@@ -280,21 +280,41 @@ func fillInput(ctx context.Context, selector, value string) error {
 		const el = document.querySelector(%s);
 		if (!el) return false;
 		el.focus();
-		const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-		setter.call(el, %s);
-		el.dispatchEvent(new Event('input', { bubbles: true }));
-		el.dispatchEvent(new Event('change', { bubbles: true }));
-		return el.value === %s;
-	})()`, selectorJSON, string(valueJSON), string(valueJSON))
-	var filled bool
+		el.value = '';
+		return true;
+	})()`, selectorJSON)
+	var focused bool
 	if err := chromedp.Run(ctx,
 		chromedp.WaitVisible(selector, chromedp.ByQuery),
-		chromedp.Evaluate(expression, &filled),
+		chromedp.Evaluate(expression, &focused),
 	); err != nil {
 		return err
 	}
-	if !filled {
-		return fmt.Errorf("无法填写输入框 %s", selector)
+	if !focused {
+		return fmt.Errorf("未找到输入框 %s", selector)
+	}
+	if err := chromedp.Run(ctx, chromedp.SendKeys(selector, value, chromedp.ByQuery)); err != nil {
+		return err
+	}
+	var actual string
+	if err := chromedp.Run(ctx, chromedp.Evaluate(fmt.Sprintf(`(document.querySelector(%s) || {}).value || ''`, selectorJSON), &actual)); err != nil {
+		return err
+	}
+	if actual != value {
+		if err := chromedp.Run(ctx, chromedp.Evaluate(fmt.Sprintf(`(() => {
+			const el = document.querySelector(%s);
+			if (!el) return false;
+			const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+			setter.call(el, %s);
+			el.dispatchEvent(new Event('input', { bubbles: true }));
+			el.dispatchEvent(new Event('change', { bubbles: true }));
+			return el.value === %s;
+		})()`, selectorJSON, string(valueJSON), string(valueJSON)), &focused)); err != nil {
+			return err
+		}
+		if !focused {
+			return fmt.Errorf("无法填写输入框 %s", selector)
+		}
 	}
 	return nil
 }
@@ -383,6 +403,9 @@ func waitForStableCaptcha(ctx context.Context, timeout time.Duration) (captchaBo
 		if strings.Contains(strings.ToLower(state.Text), "captcha failed") {
 			return captchaBox{}, false, errors.New("Cloudflare Turnstile 验证组件加载失败")
 		}
+		if strings.Contains(strings.ToLower(state.Text), "email address is taken") {
+			return captchaBox{}, false, errors.New("该邮箱已被注册")
+		}
 		if state.HasOTPInput || strings.Contains(state.Text, "Check your email") || strings.Contains(state.URL, "/onboarding") || strings.Contains(state.URL, "/new") {
 			return captchaBox{}, true, nil
 		}
@@ -421,6 +444,9 @@ func waitForCheckEmail(ctx context.Context, timeout time.Duration) (bool, error)
 		}
 		if strings.Contains(strings.ToLower(state.Text), "captcha failed") {
 			return false, errors.New("Cloudflare Turnstile 验证失败，请重试")
+		}
+		if strings.Contains(strings.ToLower(state.Text), "email address is taken") {
+			return false, errors.New("该邮箱已被注册")
 		}
 		if state.HasOTPInput || strings.Contains(state.Text, "Check your email") || strings.Contains(state.URL, "/onboarding") || strings.Contains(state.URL, "/new") {
 			return true, nil
