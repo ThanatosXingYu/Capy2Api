@@ -11,6 +11,7 @@ services:
       TZ: Asia/Shanghai
     volumes:
       - ./data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9487/api/health"]
       interval: 30s

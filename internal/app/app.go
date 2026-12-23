@@ -47,6 +47,11 @@ func Run(frontendAssets fs.FS, version string) error {
 	models := NewModelRouter(store)
 	proxy := NewProxy(config, store, models, capy)
 	api := NewAPI(store, capy, models, proxy, config)
+	devicePool := NewDevicePool(config, store, capy)
+	api.SetDevicePool(devicePool)
+	proxy.SetAccountBannedHook(devicePool.Trigger)
+	devicePool.Start()
+	defer devicePool.Close()
 	releaseChecker := NewReleaseChecker(version)
 	adminAuth := NewAdminAuth(config)
 
@@ -67,6 +72,9 @@ func Run(frontendAssets fs.FS, version string) error {
 	adminMux.HandleFunc("GET /api/account-jobs", api.HandleAccountJobs)
 	adminMux.HandleFunc("GET /api/account-jobs/{id}", api.HandleAccountJob)
 	adminMux.HandleFunc("DELETE /api/accounts/errors", api.HandleErrorAccountsDelete)
+	adminMux.HandleFunc("DELETE /api/accounts/banned", api.HandleBannedAccountsDelete)
+	adminMux.HandleFunc("GET /api/device-pool", api.HandleDevicePool)
+	adminMux.HandleFunc("POST /api/device-pool/reconcile", api.HandleDevicePoolReconcile)
 	adminMux.HandleFunc("PATCH /api/accounts/{id}", api.HandleAccountUpdate)
 	adminMux.HandleFunc("DELETE /api/accounts/{id}", api.HandleAccountDelete)
 	adminMux.HandleFunc("POST /api/accounts/{id}/sync", api.HandleAccountSync)
@@ -83,6 +91,7 @@ func Run(frontendAssets fs.FS, version string) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/health", handleHealth(version))
+	mux.HandleFunc("POST /api/auth/setup", adminAuth.HandleSetup)
 	mux.HandleFunc("POST /api/auth/login", adminAuth.HandleLogin)
 	mux.HandleFunc("POST /api/auth/logout", adminAuth.HandleLogout)
 	mux.HandleFunc("GET /api/auth/status", adminAuth.HandleStatus)
@@ -105,8 +114,8 @@ func Run(frontendAssets fs.FS, version string) error {
 		IdleTimeout: 90 * time.Second, MaxHeaderBytes: 1 << 20,
 	}
 
-	if defaultAdminPasswordActive(snapshot.AdminPassword) {
-		log.Printf("WARNING: default admin password is active; change it in Settings before exposing this service")
+	if !adminPasswordConfigured(snapshot.AdminPassword) {
+		log.Printf("Admin password is not configured; complete first-time setup in the web console")
 	}
 	log.Printf("Capy API base URL: %s", snapshot.CapyAPIBaseURL)
 	if strings.TrimSpace(snapshot.ProxyURL) != "" {

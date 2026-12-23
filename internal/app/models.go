@@ -26,6 +26,7 @@ type ModelView struct {
 	DefaultEffort       string            `json:"default_effort,omitempty"`
 	Ads                 bool              `json:"ads,omitempty"`
 	OptionalAds         bool              `json:"optional_ads,omitempty"`
+	Free                bool              `json:"free,omitempty"`
 	Unavailable         string            `json:"unavailable,omitempty"`
 	Pricing             *CapyModelPricing `json:"pricing,omitempty"`
 }
@@ -62,10 +63,10 @@ func NewModelRouter(store *Store) *ModelRouter {
 
 func (r *ModelRouter) Catalog() []ModelView {
 	type aggregate struct {
-		view         ModelView
-		accounts     map[string]struct{}
-		available    bool
-		unavailable  string
+		view        ModelView
+		accounts    map[string]struct{}
+		available   bool
+		unavailable string
 	}
 	aggregates := map[string]*aggregate{}
 	accounts := r.store.Accounts()
@@ -76,19 +77,24 @@ func (r *ModelRouter) Catalog() []ModelView {
 			}
 			entry := aggregates[model.ID]
 			if entry == nil {
+				free := capyModelIsFree(model)
 				entry = &aggregate{
 					view: ModelView{
 						ID: model.ID, Alias: model.ID, Upstream: model.ID, Provider: model.Provider, Name: model.Name,
 						ContextWindow: model.Limits.Context, OutputLimit: model.Limits.Output,
-						Enabled: true, ResponsesChatCompat: defaultResponsesChatCompat(model.ID),
+						Enabled: free, ResponsesChatCompat: defaultResponsesChatCompat(model.ID),
 						Efforts: append([]string(nil), model.Efforts...), DefaultEffort: model.DefaultEffort,
-						Ads: model.Ads, OptionalAds: model.OptionalAds, Pricing: model.Pricing,
+						Ads: model.Ads, OptionalAds: model.OptionalAds, Free: free, Pricing: model.Pricing,
 					},
 					accounts: map[string]struct{}{},
 				}
 				aggregates[model.ID] = entry
 			}
 			entry.accounts[account.ID] = struct{}{}
+			if capyModelIsFree(model) {
+				entry.view.Free = true
+				entry.view.Enabled = true
+			}
 			if model.Unavailable == "" {
 				entry.available = true
 			} else if entry.unavailable == "" {
@@ -123,6 +129,7 @@ func (r *ModelRouter) Catalog() []ModelView {
 		if !entry.available {
 			entry.view.Unavailable = entry.unavailable
 		}
+		entry.view.Enabled = entry.view.Free
 		if setting, ok := settings[upstream]; ok {
 			entry.view.Alias = setting.Alias
 			entry.view.Enabled = setting.Enabled
@@ -136,8 +143,20 @@ func (r *ModelRouter) Catalog() []ModelView {
 		entry.view.AccountCount = len(entry.view.Accounts)
 		result = append(result, entry.view)
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Alias < result[j].Alias })
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].Free != result[j].Free {
+			return result[i].Free
+		}
+		return result[i].Alias < result[j].Alias
+	})
 	return result
+}
+
+func capyModelIsFree(model CapyModel) bool {
+	if model.Ads {
+		return true
+	}
+	return model.Pricing != nil && model.Pricing.Input == 0 && model.Pricing.Output == 0
 }
 
 func defaultResponsesChatCompat(string) bool {

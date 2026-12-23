@@ -11,10 +11,14 @@ function contextLabel(tokens: number) {
   return String(tokens || '—');
 }
 
+function modelIsFree(model: ModelRecord) {
+  return Boolean(model.free) || Boolean(model.ads) || (model.pricing?.input === 0 && model.pricing?.output === 0);
+}
+
 function pricingLabel(model: ModelRecord) {
   if (model.ads) return 'Ads 免费';
+  if (modelIsFree(model)) return '免费';
   if (!model.pricing) return '—';
-  if (model.pricing.input === 0 && model.pricing.output === 0) return '免费';
   return `入 ${model.pricing.input} / 出 ${model.pricing.output}`;
 }
 
@@ -34,7 +38,10 @@ export default function ModelsPage() {
   const load = useCallback(async () => {
     try {
       const response = await apiFetch<{ data: ModelRecord[] }>('/api/models');
-      setModels(response.data || []);
+      setModels([...(response.data || [])].sort((left, right) => {
+        const freeDiff = Number(modelIsFree(right)) - Number(modelIsFree(left));
+        return freeDiff || left.alias.localeCompare(right.alias);
+      }));
       setError('');
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : '无法加载模型');
@@ -117,16 +124,16 @@ export default function ModelsPage() {
   };
 
   const enabledCount = models.filter((model) => model.enabled).length;
-  const adsCount = models.filter((model) => model.ads).length;
+  const freeCount = models.filter(modelIsFree).length;
   const unavailableCount = models.filter((model) => model.unavailable).length;
 
   return (
-    <PageShell title="模型管理" description="Capy 模型目录、对外别名与 Responses 兼容设置">
+    <PageShell title="模型管理" description="默认仅启用免费模型，其余模型保持关闭但可随时开启">
       {error ? <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700" role="alert"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</div> : null}
       <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <div className="rounded-lg border border-zinc-200 bg-white px-4 py-3.5"><p className="text-xs text-zinc-500">模型总数</p><p className="mt-1 text-xl font-semibold text-zinc-900">{models.length}</p></div>
         <div className="rounded-lg border border-zinc-200 bg-white px-4 py-3.5"><p className="text-xs text-zinc-500">当前启用</p><p className="mt-1 text-xl font-semibold text-zinc-900">{enabledCount}</p></div>
-        <div className="rounded-lg border border-zinc-200 bg-white px-4 py-3.5"><p className="text-xs text-zinc-500">Ads 模型</p><p className="mt-1 text-xl font-semibold text-emerald-600">{adsCount}</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-4 py-3.5"><p className="text-xs text-zinc-500">免费模型</p><p className="mt-1 text-xl font-semibold text-emerald-600">{freeCount}</p></div>
         <div className="flex items-center gap-3 rounded-lg border border-zinc-200 bg-white px-4 py-3.5"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-zinc-100 text-zinc-600"><Braces size={18} /></span><div className="min-w-0"><p className="text-xs text-zinc-500">不可用 / 受限</p><p className="mt-1 text-xl font-semibold text-zinc-900">{unavailableCount}</p></div></div>
       </section>
 
@@ -164,6 +171,7 @@ export default function ModelsPage() {
                       <div className="flex flex-wrap items-center gap-1">
                         <Chip radius="sm" size="sm" variant="flat">{model.provider || 'capy'}</Chip>
                         {model.ads ? <Chip color="success" radius="sm" size="sm" variant="flat">Ads</Chip> : null}
+                        {modelIsFree(model) && !model.ads ? <Chip color="success" radius="sm" size="sm" variant="flat">免费</Chip> : null}
                         {model.unavailable ? <Tooltip content={model.unavailable}><Chip color="danger" radius="sm" size="sm" variant="flat">受限</Chip></Tooltip> : null}
                       </div>
                     </TableCell>
@@ -176,7 +184,7 @@ export default function ModelsPage() {
                     </TableCell>
                     <TableCell><span className="whitespace-nowrap text-zinc-600">{contextLabel(model.context_window)} / {contextLabel(model.output_limit)}</span></TableCell>
                     <TableCell><span className="font-medium text-zinc-800">{model.account_count}</span></TableCell>
-                    <TableCell><span className="whitespace-nowrap text-xs text-zinc-500">{pricingLabel(model)}</span></TableCell>
+                    <TableCell>{modelIsFree(model) ? <Chip color="success" radius="sm" size="sm" variant="flat">{pricingLabel(model)}</Chip> : <span className="whitespace-nowrap text-xs text-zinc-500">{pricingLabel(model)}</span>}</TableCell>
                     <TableCell>
                       <Tooltip content="Capy 网页版 API 通过 Chat Completions 兼容层支持 Responses API">
                         <div className="flex min-w-24 items-center gap-2">
@@ -193,7 +201,7 @@ export default function ModelsPage() {
                     <TableCell>
                       <div className="flex justify-end gap-1">
                         <Tooltip content="编辑对外别名"><Button isIconOnly aria-label="编辑模型别名" radius="sm" size="sm" variant="light" onPress={() => openEdit(model)}><Pencil size={16} /></Button></Tooltip>
-                        {model.alias !== model.upstream || !model.enabled || !model.responses_chat_compat ? (
+                        {model.alias !== model.upstream || model.enabled !== modelIsFree(model) || !model.responses_chat_compat ? (
                           <Tooltip content="重置模型设置"><Button isIconOnly aria-label="重置模型设置" color="danger" radius="sm" size="sm" variant="light" onPress={() => openReset(model)}><RotateCcw size={16} /></Button></Tooltip>
                         ) : null}
                       </div>
@@ -212,7 +220,7 @@ export default function ModelsPage() {
       </Modal>
 
       <Modal isOpen={resetConfirm.isOpen} radius="sm" onOpenChange={resetConfirm.onOpenChange}>
-        <ModalContent>{(onClose) => <><ModalHeader>重置模型设置</ModalHeader><ModalBody><p className="text-sm text-zinc-600">确定将 <code className="font-mono font-semibold text-zinc-900">{resetting?.alias}</code> 恢复为默认别名、启用状态和 Responses 兼容设置？</p></ModalBody><ModalFooter><Button radius="sm" variant="light" onPress={onClose}>取消</Button><Button color="danger" isLoading={busy === resetting?.upstream} radius="sm" onPress={() => void resetModel()}>重置</Button></ModalFooter></>}</ModalContent>
+        <ModalContent>{(onClose) => <><ModalHeader>重置模型设置</ModalHeader><ModalBody><p className="text-sm text-zinc-600">确定将 <code className="font-mono font-semibold text-zinc-900">{resetting?.alias}</code> 恢复为默认设置？免费模型默认启用，其他模型默认停用。</p></ModalBody><ModalFooter><Button radius="sm" variant="light" onPress={onClose}>取消</Button><Button color="danger" isLoading={busy === resetting?.upstream} radius="sm" onPress={() => void resetModel()}>重置</Button></ModalFooter></>}</ModalContent>
       </Modal>
     </PageShell>
   );

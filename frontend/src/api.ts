@@ -101,7 +101,7 @@ export interface Account {
   id: string;
   name: string;
   note: string;
-  status: 'active' | 'paused' | 'error' | 'syncing';
+  status: 'active' | 'paused' | 'error' | 'syncing' | 'banned';
   enabled: boolean;
   user: UserInfo;
   org_id?: string;
@@ -123,6 +123,7 @@ export interface APIKeyRecord {
   id: string;
   name: string;
   prefix: string;
+  secret?: string;
   enabled: boolean;
   allowed_models?: string[];
   rpm_limit: number;
@@ -162,6 +163,7 @@ export interface ModelRecord {
   default_effort?: string;
   ads?: boolean;
   optional_ads?: boolean;
+  free?: boolean;
   unavailable?: string;
   pricing?: CapyModelPricing;
 }
@@ -315,6 +317,9 @@ export interface SettingsResponse {
   mail_api_key_configured: boolean;
   browser_path: string;
   browser_remote_url: string;
+  device_pool_enabled: boolean;
+  device_pool_size: number;
+  device_image: string;
   audit_debug_enabled: boolean;
   system_prompt_enabled: boolean;
   system_prompt: string;
@@ -322,8 +327,31 @@ export interface SettingsResponse {
   request_timeout_seconds: number;
   audit_retention_days: number;
   audit_detail_retention_days: number;
-  default_password: boolean;
+  password_configured: boolean;
   loaded_at: string;
+}
+
+export interface DevicePoolContainer {
+  account_id: string;
+  account_name?: string;
+  email?: string;
+  container_id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  running: boolean;
+}
+
+export interface DevicePoolStatus {
+  enabled: boolean;
+  size: number;
+  image: string;
+  docker_available: boolean;
+  error?: string;
+  containers: DevicePoolContainer[];
+  eligible_accounts: number;
+  updated_at: string;
 }
 
 export interface VersionInfo {
@@ -359,7 +387,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     } catch {
       // Keep the status-based fallback.
     }
-    if (response.status === 401 && path !== '/api/auth/login') {
+    if (response.status === 401 && !path.startsWith('/api/auth/')) {
       window.dispatchEvent(new Event('capy2api:unauthorized'));
     }
     throw new APIError(message, response.status);

@@ -60,7 +60,7 @@ func (s *RegistrationService) RegisterAccount(ctx context.Context, email, passwo
 	if err != nil {
 		return AccountView{}, err
 	}
-	return s.importClientCookie(ctx, email, clientCookie, name, note)
+	return s.importClientCookie(ctx, email, password, clientCookie, name, note)
 }
 
 func (s *RegistrationService) ImportWithPassword(ctx context.Context, email, password, name, note string) (AccountView, error) {
@@ -73,10 +73,10 @@ func (s *RegistrationService) ImportWithPassword(ctx context.Context, email, pas
 	if err != nil {
 		return AccountView{}, err
 	}
-	return s.importClientCookie(ctx, email, clientCookie, name, note)
+	return s.importClientCookie(ctx, email, password, clientCookie, name, note)
 }
 
-func (s *RegistrationService) importClientCookie(ctx context.Context, email, clientCookie, name, note string) (AccountView, error) {
+func (s *RegistrationService) importClientCookie(ctx context.Context, email, password, clientCookie, name, note string) (AccountView, error) {
 	login, err := s.capy.ValidateLogin(ctx, clientCookie, "")
 	if err != nil {
 		return AccountView{}, fmt.Errorf("Capy 登录态无效: %w", err)
@@ -96,10 +96,13 @@ func (s *RegistrationService) importClientCookie(ctx context.Context, email, cli
 	if err != nil {
 		return AccountView{}, fmt.Errorf("保存账号失败: %w", err)
 	}
+	if err := s.store.SetAccountLoginPassword(view.ID, password); err != nil {
+		return view, fmt.Errorf("保存登录密码失败: %w", err)
+	}
 	synced, syncErr := s.capy.Sync(ctx, view.ID)
 	if syncErr != nil {
 		view, _ = s.store.UpdateAccount(view.ID, func(stored *Account) error {
-			stored.Status = "error"
+			stored.Status = accountStatusForError(syncErr)
 			stored.LastError = syncErr.Error()
 			return nil
 		})

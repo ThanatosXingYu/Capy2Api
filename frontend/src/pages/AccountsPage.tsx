@@ -3,14 +3,23 @@ import { AlertCircle, Download, Eye, FileWarning, KeyRound, Pause, Pencil, Play,
 import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Pagination, Skeleton, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow, Textarea, Tooltip, useDisclosure } from '@heroui/react';
 import { EmptyState, PageShell } from '../components/PageShell';
 import { useToast } from '../components/Toast';
-import { apiFetch, type Account, type AccountCredentialImportResponse, type AccountJob, type AccountJobItem, errorMessage, formatCredits, formatDateTime, formatTokens, jsonRequest } from '../api';
+import { apiFetch, type Account, type AccountCredentialImportResponse, type AccountJob, type AccountJobItem, type DevicePoolStatus, errorMessage, formatDateTime, formatTokens, jsonRequest } from '../api';
 
 const statusMeta = {
-  active: { label: '运行中', color: 'success' as const },
+  active: { label: '正常', color: 'success' as const },
   paused: { label: '已暂停', color: 'warning' as const },
   error: { label: '异常', color: 'danger' as const },
   syncing: { label: '同步中', color: 'primary' as const },
+  banned: { label: '已封禁', color: 'danger' as const },
 };
+
+function modelIsFree(model: Account['models'][number]) {
+  return Boolean(model.ads) || (model.pricing?.input === 0 && model.pricing?.output === 0);
+}
+
+function accountIsBanned(account: Account) {
+  return account.status === 'banned' || (account.status === 'error' && /suspended/i.test(account.last_error || ''));
+}
 
 function normalizeAccount(account: Account): Account {
   return {
@@ -22,17 +31,6 @@ function normalizeAccount(account: Account): Account {
 
 function connectedDevices(account: Account) {
   return (account.devices || []).filter((device) => device.connected);
-}
-
-function balanceLabel(account: Account) {
-  const balance = account.billing?.balance;
-  if (!balance) return { primary: '未同步', secondary: '—' };
-  if (balance.unlimited) return { primary: '无限额度', secondary: 'Unlimited' };
-  const plan = account.billing?.plans?.find((item) => item.status === 'active') || account.billing?.plans?.[0];
-  return {
-    primary: `${formatCredits(balance.remaining_credits)} credits`,
-    secondary: plan ? plan.name : `已用 ${formatCredits(balance.used_credits)}`,
-  };
 }
 
 const jobTypeLabel: Record<AccountJob['type'], string> = {
@@ -53,17 +51,6 @@ const jobItemStatusMeta: Record<AccountJobItem['status'], { label: string; color
   completed: { label: '成功', color: 'success' },
   failed: { label: '失败', color: 'danger' },
 };
-
-function parseEmailLines(value: string) {
-  const seen = new Set<string>();
-  return value.split(/[\s,;]+/).map((item) => item.trim()).filter((item) => {
-    if (!item || !item.includes('@')) return false;
-    const lower = item.toLowerCase();
-    if (seen.has(lower)) return false;
-    seen.add(lower);
-    return true;
-  });
-}
 
 function parseCredentialLines(value: string) {
   const rows: Array<{ email: string; password: string }> = [];
@@ -182,8 +169,10 @@ export default function AccountsPage() {
   const [loginCookie, setLoginCookie] = useState('');
   const [loginSessionID, setLoginSessionID] = useState('');
   const [jobs, setJobs] = useState<AccountJob[]>([]);
-  const [registerEmails, setRegisterEmails] = useState('');
-  const [registerNote, setRegisterNote] = useState('');
+  const [detailJob, setDetailJob] = useState<AccountJob | null>(null);
+  const [jobsOpen, setJobsOpen] = useState(false);
+  const [devicePool, setDevicePool] = useState<DevicePoolStatus | null>(null);
+  const [poolBusy, setPoolBusy] = useState(false);
   const [credentialLines, setCredentialLines] = useState('');
   const [credentialNote, setCredentialNote] = useState('');
   const credentialFileInput = useRef<HTMLInputElement>(null);
@@ -193,7 +182,7 @@ export default function AccountsPage() {
   const deleteErrorsModal = useDisclosure();
   const editModal = useDisclosure();
   const detailModal = useDisclosure();
-  const registerModal = useDisclosure();
+  const jobDetailModal = useDisclosure();
   const credentialImportModal = useDisclosure();
   const { showToast } = useToast();
 
@@ -224,7 +213,29 @@ export default function AccountsPage() {
     }
   }, [load]);
 
-  useEffect(() => { void loadJobs(); }, [loadJobs]);
+  const loadPool = useCallback(async () => {
+    try {
+      const status = await apiFetch<DevicePoolStatus>('/api/device-pool');
+      setDevicePool(status);
+    } catch {
+      // Device pool status is optional when the Docker socket is unavailable.
+    }
+  }, []);
+
+  const poolContainers = devicePool?.containers ?? [];
+  const poolSignature = poolContainers.map((container) => `${container.account_id}:${container.state}`).join('|');
+  useEffect(() => {
+    if (!poolSignature) return;
+    void load();
+  }, [poolSignature, load]);
+
+  useEffect(() => { void loadJobs(); void loadPool(); }, [loadJobs, loadPool]);
+
+
+  useEffect(() => {
+    const timer = window.setInterval(() => { void loadPool(); }, 5000);
+    return () => window.clearInterval(timer);
+  }, [loadPool]);
 
   useEffect(() => {
     if (!jobs.some((job) => job.status === 'running')) return;
@@ -260,34 +271,22 @@ export default function AccountsPage() {
     loginModal.onOpen();
   };
 
-  const openRegisterModal = () => {
-    setRegisterEmails('');
-    setRegisterNote('');
-    registerModal.onOpen();
+  const openJobDetail = (job: AccountJob) => {
+    setDetailJob(job);
+    jobDetailModal.onOpen();
   };
 
-  const startRegisterJob = async () => {
-    const emails = parseEmailLines(registerEmails);
-    if (emails.length === 0) {
-      showToast('error', '无法开始自动注册', '请至少填写一个有效邮箱地址');
-      return;
-    }
-    setBusy('register-job');
+  const reconcileDevicePool = async () => {
+    setPoolBusy(true);
     try {
-      const job = await apiFetch<AccountJob>('/api/accounts/register-batch', jsonRequest('POST', {
-        emails,
-        note: registerNote.trim(),
-      }));
-      registerModal.onClose();
-      setRegisterEmails('');
-      setRegisterNote('');
-      hadRunningJob.current = true;
-      setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
-      showToast('success', '注册任务已开始', `正在后台注册 ${emails.length} 个账号，完成后可下载明文账号密码`);
+      await apiFetch<DevicePoolStatus>('/api/device-pool/reconcile', jsonRequest('POST', {}));
+      await new Promise((resolve) => window.setTimeout(resolve, 1200));
+      await Promise.all([loadPool(), load()]);
+      showToast('success', '设备池已刷新', '正在按配置启动或切换设备容器');
     } catch (requestError) {
-      showToast('error', '启动注册任务失败', errorMessage(requestError, '请检查 JesusMail、浏览器与代理配置'));
+      showToast('error', '刷新设备池失败', errorMessage(requestError, '请确认网关容器已挂载 Docker Socket'));
     } finally {
-      setBusy('');
+      setPoolBusy(false);
     }
   };
 
@@ -392,10 +391,10 @@ export default function AccountsPage() {
     try {
       await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
       await load();
-      showToast('success', '同步成功', `“${account.name}”设备、额度与模型已更新`);
+      showToast('success', '刷新成功', `“${account.name}”状态、设备与模型已更新`);
     } catch (requestError) {
       await load();
-      showToast('error', '同步失败', `“${account.name}”：${errorMessage(requestError, '未知错误')}`);
+      showToast('error', '刷新失败', `“${account.name}”：${errorMessage(requestError, '未知错误')}`);
     } finally {
       setBusy('');
     }
@@ -524,13 +523,13 @@ export default function AccountsPage() {
       const failures = results.flatMap((result, index) => result.status === 'rejected' ? [{ account: accounts[index], reason: result.reason }] : []);
       await load();
       if (failures.length === 0) {
-        showToast('success', '一键同步完成', `${accounts.length} 个账号已全部同步成功`);
+        showToast('success', '一键刷新完成', `${accounts.length} 个账号已全部刷新成功`);
         return;
       }
       const failedNames = failures.slice(0, 3).map(({ account }) => `“${account.name}”`).join('、');
       const remaining = failures.length > 3 ? `等 ${failures.length} 个账号` : '';
       const firstError = errorMessage(failures[0].reason, '未知错误');
-      showToast('error', '一键同步部分失败', `${accounts.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
+      showToast('error', '一键刷新部分失败', `${accounts.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
     } finally {
       setBusy('');
     }
@@ -566,15 +565,15 @@ export default function AccountsPage() {
     }
   };
 
-  const removeErrorAccounts = async () => {
-    setBusy('delete:errors');
+  const removeBannedAccounts = async () => {
+    setBusy('delete:banned');
     try {
-      const result = await apiFetch<{ deleted: number }>('/api/accounts/errors', { method: 'DELETE' });
+      const result = await apiFetch<{ deleted: number }>('/api/accounts/banned', { method: 'DELETE' });
       deleteErrorsModal.onClose();
-      await load();
-      showToast('success', '异常账号已删除', `已删除 ${result.deleted} 个异常账号`);
+      await Promise.all([load(), loadPool()]);
+      showToast('success', '被封账号已删除', `已删除 ${result.deleted} 个被封账号`);
     } catch (requestError) {
-      showToast('error', '删除异常账号失败', errorMessage(requestError, '请稍后重试'));
+      showToast('error', '删除被封账号失败', errorMessage(requestError, '请稍后重试'));
     } finally {
       setBusy('');
     }
@@ -586,13 +585,13 @@ export default function AccountsPage() {
   };
 
   const activeCount = accounts.filter((account) => account.enabled && account.status === 'active').length;
-  const errorCount = accounts.filter((account) => account.status === 'error').length;
+  const bannedCount = accounts.filter(accountIsBanned).length;
   const deviceCount = accounts.reduce((sum, account) => sum + connectedDevices(account).length, 0);
   const modelCount = new Set(accounts.flatMap((account) => account.models.map((model) => model.id))).size;
-  const batchBusy = busy === 'sync:all' || busy === 'delete:errors';
-  const latestJob = jobs[0] || null;
-  const jobRunning = jobs.some((job) => job.status === 'running');
-  const latestJobStatus = latestJob ? jobStatusMeta[latestJob.status] || jobStatusMeta.failed : null;
+  const batchBusy = busy === 'sync:all' || busy === 'delete:banned';
+  const runningJob = jobs.find((job) => job.status === 'running') || null;
+  const jobRunning = Boolean(runningJob);
+  const poolRunning = poolContainers.filter((container) => container.running).length;
 
   return (
     <PageShell title="账号管理" description="Capy 网页版登录态、设备配对与模型同步" action={{ label: '导入登录态', icon: Plus, onPress: openLoginImport }}>
@@ -608,67 +607,112 @@ export default function AccountsPage() {
       </section>
 
       <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
-        <div className="flex flex-col gap-3 border-b border-zinc-100 p-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-col gap-3 p-4 lg:flex-row lg:items-center lg:justify-between lg:p-5">
           <div className="flex items-start gap-3">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-sky-700"><UserPlus size={18} /></span>
             <div>
-              <h2 className="text-sm font-semibold text-zinc-900">自动注册与批量导入</h2>
-              <p className="mt-0.5 text-xs leading-5 text-zinc-500">使用 JesusMail 邮箱验证码与桌面 Chrome 自动注册 Capy 账号，或批量导入邮箱密码并自动登录。任务结果包含明文密码，请妥善保管下载文件。</p>
+              <h2 className="text-sm font-semibold text-zinc-900">批量导入账号</h2>
+              <p className="mt-0.5 text-xs leading-5 text-zinc-500">批量导入邮箱和密码并自动登录同步；任务结果保存在后台，可在任务列表中查看或下载。</p>
             </div>
           </div>
           <div className="flex shrink-0 flex-wrap gap-2">
-            <Button color="primary" isDisabled={loading || jobRunning || Boolean(busy)} isLoading={busy === 'register-job'} radius="sm" size="sm" startContent={busy === 'register-job' ? null : <UserPlus size={15} />} onPress={openRegisterModal}>自动注册账号</Button>
-            <Button isDisabled={loading || jobRunning || Boolean(busy)} isLoading={busy === 'import-credentials-job'} radius="sm" size="sm" startContent={busy === 'import-credentials-job' ? null : <KeyRound size={15} />} variant="bordered" onPress={openCredentialImport}>批量导入邮箱密码</Button>
+            <Tooltip content="自动注册功能暂未开放，后续接入"><span><Button isDisabled radius="sm" size="sm" startContent={<UserPlus size={15} />} variant="flat">自动注册（占位）</Button></span></Tooltip>
+            <Button color="primary" isDisabled={loading || jobRunning || Boolean(busy)} isLoading={busy === 'import-credentials-job'} radius="sm" size="sm" startContent={busy === 'import-credentials-job' ? null : <KeyRound size={15} />} onPress={openCredentialImport}>批量导入邮箱密码</Button>
           </div>
         </div>
-        {latestJob ? (
-          <div className="space-y-4 p-4 sm:p-5">
-            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-medium text-zinc-900">{jobTypeLabel[latestJob.type] || latestJob.type}</span>
-                  <Chip color={latestJobStatus?.color || 'default'} radius="sm" size="sm" variant="flat">{latestJobStatus?.label || latestJob.status}</Chip>
-                  <span className="text-xs text-zinc-500">{latestJob.completed}/{latestJob.total} · 成功 {latestJob.succeeded} · 失败 {latestJob.failed}</span>
-                </div>
-                <p className="text-xs text-zinc-400">开始于 {formatDateTime(latestJob.created_at)}{latestJob.finished_at ? ` · 完成于 ${formatDateTime(latestJob.finished_at)}` : ''}{latestJob.error ? ` · ${latestJob.error}` : ''}</p>
+        {runningJob ? (
+          <div className="border-t border-zinc-100 px-4 py-3 sm:px-5">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="font-medium text-zinc-900">{jobTypeLabel[runningJob.type] || runningJob.type}</span>
+                <Chip color="primary" radius="sm" size="sm" variant="flat">进行中</Chip>
+                <span className="text-xs text-zinc-500">{runningJob.completed}/{runningJob.total} · 成功 {runningJob.succeeded} · 失败 {runningJob.failed}</span>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <Button isDisabled={latestJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => downloadJobJSON(latestJob)}>下载 JSON</Button>
-                <Button isDisabled={latestJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => downloadJobCSV(latestJob)}>下载 CSV</Button>
-              </div>
+              <Button radius="sm" size="sm" variant="bordered" onPress={() => openJobDetail(runningJob)}>查看进度</Button>
             </div>
-            <div>
-              <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100"><div className="h-full rounded-full bg-blue-500 transition-all" style={{ width: `${Math.round((latestJob.completed / Math.max(1, latestJob.total)) * 100)}%` }} /></div>
-              <div className="mt-3 overflow-x-auto rounded-md border border-zinc-200">
-                <Table aria-label="账号任务明细" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-2.5 text-xs' }}>
-                  <TableHeader><TableColumn>邮箱</TableColumn><TableColumn>明文密码</TableColumn><TableColumn>状态</TableColumn><TableColumn>结果</TableColumn></TableHeader>
-                  <TableBody items={latestJob.items}>
-                    {(item) => {
-                      const itemStatus = jobItemStatusMeta[item.status] || jobItemStatusMeta.failed;
-                      return (
-                        <TableRow key={item.email}>
-                          <TableCell><span className="font-medium text-zinc-800">{item.email}</span>{item.note ? <p className="mt-0.5 max-w-48 truncate text-[11px] text-zinc-400" title={item.note}>{item.note}</p> : null}</TableCell>
-                          <TableCell><code className="whitespace-nowrap font-mono text-xs text-zinc-700">{item.password || '—'}</code></TableCell>
-                          <TableCell><Chip color={itemStatus.color} radius="sm" size="sm" variant="flat">{itemStatus.label}</Chip></TableCell>
-                          <TableCell><div className="min-w-40 text-zinc-500">{item.status === 'completed' ? `${item.account_id || ''}${item.models ? ` · ${item.models} 模型` : ''}${item.devices ? ` · ${item.devices} 设备` : ''}` : item.error || '—'}</div></TableCell>
-                        </TableRow>
-                      );
-                    }}
-                  </TableBody>
-                </Table>
-              </div>
-            </div>
+            <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-zinc-100"><div className="h-full rounded-full bg-blue-500 transition-all" style={{ width: `${Math.round((runningJob.completed / Math.max(1, runningJob.total)) * 100)}%` }} /></div>
           </div>
-        ) : (
-          <div className="px-4 py-4 text-sm text-zinc-500 sm:px-5">尚无账号任务。自动注册与批量导入会在后台串行执行，完成后可在此下载包含明文邮箱和密码的结果文件。</div>
-        )}
+        ) : null}
+        {jobs.length > 0 ? (
+          <div className="border-t border-zinc-100">
+            <div className="flex items-center justify-between gap-3 px-4 py-3 sm:px-5">
+              <p className="text-xs text-zinc-500">任务记录 {jobs.length} 条 · 列表默认收起，明文密码仅在详情或下载文件中显示</p>
+              <Button radius="sm" size="sm" variant="bordered" onPress={() => setJobsOpen((value) => !value)}>{jobsOpen ? '收起列表' : '展开列表'}</Button>
+            </div>
+            {jobsOpen ? (
+              <div className="max-h-80 divide-y divide-zinc-100 overflow-auto border-t border-zinc-100">
+                {jobs.slice(0, 30).map((job) => {
+                  const meta = jobStatusMeta[job.status] || jobStatusMeta.failed;
+                  return (
+                    <div key={job.id} className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5">
+                      <div className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="font-medium text-zinc-800">{jobTypeLabel[job.type] || job.type}</span>
+                        <Chip color={meta.color} radius="sm" size="sm" variant="flat">{meta.label}</Chip>
+                        <span className="text-xs text-zinc-500">{job.completed}/{job.total} · 成功 {job.succeeded} · 失败 {job.failed}</span>
+                        <span className="text-xs text-zinc-400">{formatDateTime(job.created_at)}</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        <Button radius="sm" size="sm" variant="light" onPress={() => openJobDetail(job)}>查看</Button>
+                        <Button isDisabled={job.items.length === 0} radius="sm" size="sm" variant="light" onPress={() => downloadJobJSON(job)}>JSON</Button>
+                        <Button isDisabled={job.items.length === 0} radius="sm" size="sm" variant="light" onPress={() => downloadJobCSV(job)}>CSV</Button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+        ) : !runningJob ? (
+          <div className="border-t border-zinc-100 px-4 py-4 text-sm text-zinc-500 sm:px-5">尚无批量导入任务。</div>
+        ) : null}
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
         <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已连接账号</p><p className="mt-1 text-xl font-semibold text-zinc-900">{accounts.length}</p></div>
         <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">当前可调度</p><p className="mt-1 text-xl font-semibold text-emerald-600">{activeCount}</p></div>
         <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已配对在线设备</p><p className="mt-1 text-xl font-semibold text-blue-600">{deviceCount}</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已封禁账号</p><p className="mt-1 text-xl font-semibold text-red-600">{bannedCount}</p></div>
         <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">可用模型</p><p className="mt-1 text-xl font-semibold text-zinc-900">{modelCount}</p></div>
+      </section>
+
+      <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
+        <div className="flex flex-col gap-3 border-b border-zinc-100 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700"><RefreshCw size={18} /></span>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900">自动设备池</h2>
+              <p className="mt-0.5 text-xs leading-5 text-zinc-500">自动启动设备容器为账号上线设备；账号被封禁时自动移除容器并切换下一个账号。</p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <Chip color={devicePool?.enabled ? (devicePool.error ? 'warning' : 'success') : 'default'} radius="sm" size="sm" variant="flat">{devicePool?.enabled ? (devicePool.error ? 'Docker 不可用' : `运行中 ${poolRunning}/${devicePool.size}`) : '已关闭'}</Chip>
+            <Button isDisabled={loading || poolBusy || !devicePool?.enabled} isLoading={poolBusy} radius="sm" size="sm" startContent={poolBusy ? null : <RefreshCw size={14} />} variant="bordered" onPress={() => void reconcileDevicePool()}>刷新设备池</Button>
+          </div>
+        </div>
+        {devicePool ? (
+          <div className="space-y-3 p-4 sm:p-5">
+            {devicePool.error ? <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">{devicePool.error}</div> : null}
+            <div className="flex flex-wrap gap-x-6 gap-y-1 text-xs text-zinc-500">
+              <span>目标设备：{devicePool.size}</span>
+              <span>已运行：{poolRunning}</span>
+              <span>可上线账号：{devicePool.eligible_accounts}</span>
+              <span>镜像：<code className="font-mono text-zinc-600">{devicePool.image}</code></span>
+            </div>
+            {poolContainers.length > 0 ? (
+              <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                {poolContainers.map((container) => (
+                  <div key={container.container_id} className="flex items-center justify-between gap-3 rounded-md border border-zinc-200 bg-zinc-50 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <p className="truncate text-xs font-medium text-zinc-800" title={container.email || container.account_id}>{container.email || container.account_name || container.account_id}</p>
+                      <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={container.name}>{container.name}</p>
+                    </div>
+                    <Chip color={container.running ? 'success' : 'default'} radius="sm" size="sm" variant="flat">{container.running ? '在线' : container.state === 'restarting' ? '重启中' : '离线'}</Chip>
+                  </div>
+                ))}
+              </div>
+            ) : <p className="text-xs text-zinc-400">{devicePool.enabled ? '尚未启动设备容器；请确认账号已保存登录密码并挂载 Docker Socket。' : '自动设备池已关闭，可在系统设置中开启。'}</p>}
+          </div>
+        ) : null}
       </section>
 
       <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
@@ -677,15 +721,16 @@ export default function AccountsPage() {
             <Input aria-label="搜索账号" className="w-full sm:w-80" classNames={{ inputWrapper: 'h-10 rounded-md border border-zinc-200 bg-white shadow-none' }} placeholder="搜索名称、邮箱、备注、组织或账号 ID" radius="sm" startContent={<Search size={16} className="text-zinc-400" />} value={query} variant="bordered" onValueChange={(value) => { setQuery(value); setPage(1); }} />
             <select aria-label="筛选账号状态" className="h-10 min-w-32 rounded-md border border-zinc-200 bg-white px-3 text-sm text-zinc-700 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20" value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value as Account['status'] | ''); setPage(1); }}>
               <option value="">全部状态</option>
-              <option value="active">运行中</option>
+              <option value="active">正常</option>
               <option value="paused">已暂停</option>
               <option value="error">异常</option>
+              <option value="banned">已封禁</option>
               <option value="syncing">同步中</option>
             </select>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:flex">
-            <Button className="col-span-2 sm:col-auto" color="danger" isDisabled={loading || errorCount === 0 || (Boolean(busy) && busy !== 'delete:errors')} isLoading={busy === 'delete:errors'} radius="sm" startContent={busy === 'delete:errors' ? null : <Trash2 size={16} />} variant="flat" onPress={deleteErrorsModal.onOpen}>一键删除异常账号{errorCount > 0 ? ` (${errorCount})` : ''}</Button>
-            <Button className="col-span-2 sm:col-auto" isDisabled={loading || accounts.length === 0 || (Boolean(busy) && busy !== 'sync:all')} isLoading={busy === 'sync:all'} radius="sm" startContent={busy === 'sync:all' ? null : <RefreshCw size={16} />} variant="bordered" onPress={() => void runBatchSync()}>一键同步全部账号</Button>
+            <Button className="col-span-2 sm:col-auto" color="danger" isDisabled={loading || bannedCount === 0 || (Boolean(busy) && busy !== 'delete:banned')} isLoading={busy === 'delete:banned'} radius="sm" startContent={busy === 'delete:banned' ? null : <Trash2 size={16} />} variant="flat" onPress={deleteErrorsModal.onOpen}>一键删除被封账号{bannedCount > 0 ? ` (${bannedCount})` : ''}</Button>
+            <Button className="col-span-2 sm:col-auto" isDisabled={loading || accounts.length === 0 || (Boolean(busy) && busy !== 'sync:all')} isLoading={busy === 'sync:all'} radius="sm" startContent={busy === 'sync:all' ? null : <RefreshCw size={16} />} variant="bordered" onPress={() => void runBatchSync()}>一键刷新</Button>
           </div>
         </div>
         {loading ? <div className="space-y-3 p-5">{Array.from({ length: 4 }).map((_, index) => <Skeleton key={index} className="h-14 w-full rounded-md" />)}</div> : (
@@ -694,18 +739,17 @@ export default function AccountsPage() {
               <TableHeader>
                 <TableColumn>账号</TableColumn>
                 <TableColumn>组织与设备</TableColumn>
-                <TableColumn>额度</TableColumn>
+                <TableColumn>状态</TableColumn>
                 <TableColumn>模型</TableColumn>
                 <TableColumn>代理用量</TableColumn>
                 <TableColumn>最近同步</TableColumn>
-                <TableColumn>状态</TableColumn>
                 <TableColumn align="end">操作</TableColumn>
               </TableHeader>
               <TableBody items={paginated} emptyContent={<EmptyState icon={Users} title={accounts.length === 0 ? '尚未导入账号' : '没有匹配账号'} description={accounts.length === 0 ? '点击“导入登录态”并粘贴 Capy 的 __client cookie' : '请调整搜索条件或账号状态筛选'} />}>
                 {(account) => {
                   const status = statusMeta[account.status] || statusMeta.error;
-                  const balance = balanceLabel(account);
                   const devices = connectedDevices(account);
+                  const banned = accountIsBanned(account);
                   return (
                     <TableRow key={account.id}>
                       <TableCell>
@@ -726,8 +770,8 @@ export default function AccountsPage() {
                       </TableCell>
                       <TableCell>
                         <div className="min-w-32">
-                          <p className="font-medium text-zinc-800">{balance.primary}</p>
-                          <p className="mt-0.5 text-xs text-zinc-400">{balance.secondary}</p>
+                          <Tooltip content={account.last_error || status.label}><Chip color={status.color} radius="sm" size="sm" variant="flat">{status.label}</Chip></Tooltip>
+                          {account.last_error ? <p className="mt-1 max-w-44 truncate text-[11px] text-zinc-400" title={account.last_error}>{account.last_error}</p> : null}
                         </div>
                       </TableCell>
                       <TableCell><span className="font-medium text-zinc-700">{account.models.length}</span></TableCell>
@@ -738,13 +782,12 @@ export default function AccountsPage() {
                         </div>
                       </TableCell>
                       <TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(account.last_sync_at)}</span></TableCell>
-                      <TableCell><Tooltip content={account.last_error || status.label}><Chip color={status.color} radius="sm" size="sm" variant="flat">{status.label}</Chip></Tooltip></TableCell>
                       <TableCell>
                         <div className="flex min-w-56 justify-end gap-1">
                           <Tooltip content="查看详情"><Button isIconOnly aria-label="查看账号详情" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => openDetail(account)}><Eye size={16} /></Button></Tooltip>
                           <Tooltip content="编辑账号"><Button isIconOnly aria-label="编辑账号" isDisabled={batchBusy} isLoading={busy === `edit:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => openEdit(account)}><Pencil size={16} /></Button></Tooltip>
-                          <Tooltip content="同步设备、额度与模型"><Button isIconOnly aria-label="同步账号" isDisabled={batchBusy} isLoading={busy === `sync:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void syncAccount(account)}><RefreshCw size={16} /></Button></Tooltip>
-                          <Tooltip content={account.enabled ? '暂停调度' : '恢复调度'}><Button isIconOnly aria-label={account.enabled ? '暂停账号' : '恢复账号'} isDisabled={batchBusy} isLoading={busy === `toggle:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void toggleAccount(account)}>{account.enabled ? <Pause size={16} /> : <Play size={16} />}</Button></Tooltip>
+                          <Tooltip content="刷新状态、设备与模型"><Button isIconOnly aria-label="刷新账号" isDisabled={batchBusy} isLoading={busy === `sync:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void syncAccount(account)}><RefreshCw size={16} /></Button></Tooltip>
+                          <Tooltip content={banned ? '账号已被封禁' : account.enabled ? '暂停调度' : '恢复调度'}><Button isIconOnly aria-label={banned ? '账号已被封禁' : account.enabled ? '暂停账号' : '恢复账号'} isDisabled={batchBusy || banned} isLoading={busy === `toggle:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void toggleAccount(account)}>{account.enabled ? <Pause size={16} /> : <Play size={16} />}</Button></Tooltip>
                           <Tooltip content="导出此账号凭据"><Button isIconOnly aria-label="导出此账号凭据" isDisabled={Boolean(busy)} isLoading={busy === `export:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void exportCredentials(account)}><Download size={16} /></Button></Tooltip>
                           <Tooltip color="danger" content="删除账号"><Button isIconOnly aria-label="删除账号" color="danger" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => { setDeleting(account); deleteModal.onOpen(); }}><Trash2 size={16} /></Button></Tooltip>
                         </div>
@@ -761,31 +804,6 @@ export default function AccountsPage() {
           <Pagination aria-label="账号列表分页" isCompact showControls page={page} total={totalPages} onChange={setPage} />
         </div>
       </section>
-
-      <Modal isOpen={registerModal.isOpen} isDismissable={busy !== 'register-job'} radius="sm" size="lg" onOpenChange={registerModal.onOpenChange}>
-        <ModalContent>{(onClose) => <>
-          <ModalHeader>自动注册 Capy 账号</ModalHeader>
-          <ModalBody>
-            <div className="space-y-4">
-              <div className="rounded-md border border-sky-200 bg-sky-50 p-4 text-xs leading-5 text-sky-800">
-                <p className="font-medium">自动注册流程</p>
-                <ol className="mt-2 list-decimal space-y-1 pl-4">
-                  <li>通过本机桌面 Chrome 打开 Capy 注册页并填写邮箱与随机密码。</li>
-                  <li>自动点击 Cloudflare Turnstile 验证，随后通过 JesusMail API 读取 6 位邮箱验证码。</li>
-                  <li>完成 Capy 初始化后保存登录态并同步组织、设备与模型。</li>
-                </ol>
-                <p className="mt-2">每个账号的随机密码会显示在任务结果中，可下载 JSON/CSV 保存。请先在系统设置中配置 JesusMail API Key 和可用的桌面 Chrome。</p>
-              </div>
-              <Textarea isRequired label="邮箱列表" labelPlacement="outside" minRows={6} placeholder={'每行一个 JesusMail 邮箱，例如：\n00577p34eap34g@mail.qlu.edu.kg\n00k19nm2nfn6hp@mail.qlu.edu.kg'} radius="sm" value={registerEmails} onValueChange={setRegisterEmails} />
-              <Textarea label="备注（可选）" labelPlacement="outside" minRows={2} placeholder="为本次注册的账号添加统一备注" radius="sm" value={registerNote} onValueChange={setRegisterNote} />
-            </div>
-          </ModalBody>
-          <ModalFooter>
-            <Button isDisabled={busy === 'register-job'} radius="sm" variant="light" onPress={onClose}>取消</Button>
-            <Button color="primary" isLoading={busy === 'register-job'} radius="sm" onPress={() => void startRegisterJob()}>开始自动注册</Button>
-          </ModalFooter>
-        </>}</ModalContent>
-      </Modal>
 
       <Modal isOpen={credentialImportModal.isOpen} isDismissable={busy !== 'import-credentials-job'} radius="sm" size="lg" onOpenChange={credentialImportModal.onOpenChange}>
         <ModalContent>{(onClose) => <>
@@ -865,7 +883,7 @@ export default function AccountsPage() {
                   <div><dt className="text-xs text-zinc-400">邮箱</dt><dd className="mt-1 break-all text-sm font-medium text-zinc-800">{detailAccount.user.email || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">Capy 用户 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.user.id || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">组织 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.org_id || '—'}</dd></div>
-                  <div><dt className="text-xs text-zinc-400">剩余额度</dt><dd className="mt-1 text-sm font-medium text-zinc-800">{balanceLabel(detailAccount).primary}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">账号状态</dt><dd className="mt-1"><Chip color={(statusMeta[detailAccount.status] || statusMeta.error).color} radius="sm" size="sm" variant="flat">{(statusMeta[detailAccount.status] || statusMeta.error).label}</Chip></dd></div>
                   <div><dt className="text-xs text-zinc-400">最近同步</dt><dd className="mt-1 text-sm text-zinc-600">{formatDateTime(detailAccount.last_sync_at)}</dd></div>
                   <div><dt className="text-xs text-zinc-400">最近错误</dt><dd className="mt-1 break-words text-sm text-zinc-600">{detailAccount.last_error || '—'}</dd></div>
                 </dl>
@@ -888,15 +906,15 @@ export default function AccountsPage() {
                         </TableBody>
                       </Table>
                     </div>
-                  ) : <p className="text-sm text-zinc-500">尚未同步到设备。请登录 Capy 客户端并配对设备后点击同步。</p>}
+                  ) : <p className="text-sm text-zinc-500">尚未同步到设备。可在系统设置中开启自动设备池，或登录 Capy 客户端配对设备后点击刷新。</p>}
                 </section>
                 <section>
                   <h3 className="mb-3 text-sm font-semibold text-zinc-900">可用模型（{detailAccount.models.length}）</h3>
                   {detailAccount.models.length > 0 ? (
                     <div className="flex max-h-72 flex-wrap gap-2 overflow-auto rounded-md border border-zinc-200 p-3">
                       {detailAccount.models.map((model) => (
-                        <Chip key={model.id} color={model.unavailable ? 'default' : model.ads ? 'success' : 'primary'} radius="sm" size="sm" variant="flat">
-                          {model.name || model.id}{model.ads ? ' · Ads' : ''}{model.unavailable ? ` · ${model.unavailable}` : ''}
+                        <Chip key={model.id} color={model.unavailable ? 'default' : modelIsFree(model) ? 'success' : 'primary'} radius="sm" size="sm" variant="flat">
+                          {model.name || model.id}{model.ads ? ' · Ads' : modelIsFree(model) ? ' · 免费' : ''}{model.unavailable ? ` · ${model.unavailable}` : ''}
                         </Chip>
                       ))}
                     </div>
@@ -906,6 +924,47 @@ export default function AccountsPage() {
             ) : null}
           </ModalBody>
           <ModalFooter><Button radius="sm" variant="light" onPress={onClose}>关闭</Button></ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={jobDetailModal.isOpen} radius="sm" scrollBehavior="inside" size="4xl" onOpenChange={jobDetailModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>{detailJob ? `${jobTypeLabel[detailJob.type] || detailJob.type} · 任务详情` : '任务详情'}</ModalHeader>
+          <ModalBody>
+            {detailJob ? (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Chip color={(jobStatusMeta[detailJob.status] || jobStatusMeta.failed).color} radius="sm" size="sm" variant="flat">{(jobStatusMeta[detailJob.status] || jobStatusMeta.failed).label}</Chip>
+                  <span className="text-xs text-zinc-500">{detailJob.completed}/{detailJob.total} · 成功 {detailJob.succeeded} · 失败 {detailJob.failed}</span>
+                  <span className="text-xs text-zinc-400">开始于 {formatDateTime(detailJob.created_at)}{detailJob.finished_at ? ` · 完成于 ${formatDateTime(detailJob.finished_at)}` : ''}</span>
+                </div>
+                {detailJob.error ? <p className="text-xs text-red-600">{detailJob.error}</p> : null}
+                <div className="overflow-x-auto rounded-md border border-zinc-200">
+                  <Table aria-label="账号任务明细" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-2.5 text-xs' }}>
+                    <TableHeader><TableColumn>邮箱</TableColumn><TableColumn>明文密码</TableColumn><TableColumn>状态</TableColumn><TableColumn>结果</TableColumn></TableHeader>
+                    <TableBody items={detailJob.items}>
+                      {(item) => {
+                        const itemStatus = jobItemStatusMeta[item.status] || jobItemStatusMeta.failed;
+                        return (
+                          <TableRow key={item.email}>
+                            <TableCell><span className="font-medium text-zinc-800">{item.email}</span>{item.note ? <p className="mt-0.5 max-w-48 truncate text-[11px] text-zinc-400" title={item.note}>{item.note}</p> : null}</TableCell>
+                            <TableCell><code className="whitespace-nowrap font-mono text-xs text-zinc-700">{item.password || '—'}</code></TableCell>
+                            <TableCell><Chip color={itemStatus.color} radius="sm" size="sm" variant="flat">{itemStatus.label}</Chip></TableCell>
+                            <TableCell><div className="min-w-40 text-zinc-500">{item.status === 'completed' ? `${item.account_id || ''}${item.models ? ` · ${item.models} 模型` : ''}${item.devices ? ` · ${item.devices} 设备` : ''}` : item.error || '—'}</div></TableCell>
+                          </TableRow>
+                        );
+                      }}
+                    </TableBody>
+                  </Table>
+                </div>
+              </div>
+            ) : null}
+          </ModalBody>
+          <ModalFooter>
+            <Button isDisabled={!detailJob || detailJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => detailJob && downloadJobJSON(detailJob)}>下载 JSON</Button>
+            <Button isDisabled={!detailJob || detailJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => detailJob && downloadJobCSV(detailJob)}>下载 CSV</Button>
+            <Button radius="sm" variant="light" onPress={onClose}>关闭</Button>
+          </ModalFooter>
         </>}</ModalContent>
       </Modal>
 
@@ -922,11 +981,11 @@ export default function AccountsPage() {
 
       <Modal isOpen={deleteErrorsModal.isOpen} radius="sm" size="sm" onOpenChange={deleteErrorsModal.onOpenChange}>
         <ModalContent>{(onClose) => <>
-          <ModalHeader>删除异常账号</ModalHeader>
-          <ModalBody><p className="text-sm leading-6 text-zinc-600">将永久删除当前 {errorCount} 个异常账号，包括其 Capy 登录态和模型路由。此操作不可撤销。</p></ModalBody>
+          <ModalHeader>删除被封账号</ModalHeader>
+          <ModalBody><p className="text-sm leading-6 text-zinc-600">将永久删除当前 {bannedCount} 个被封账号，包括其 Capy 登录态、模型路由和自动设备池中的设备容器。此操作不可撤销。</p></ModalBody>
           <ModalFooter>
             <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
-            <Button color="danger" isLoading={busy === 'delete:errors'} radius="sm" onPress={() => void removeErrorAccounts()}>确认全部删除</Button>
+            <Button color="danger" isLoading={busy === 'delete:banned'} radius="sm" onPress={() => void removeBannedAccounts()}>确认删除</Button>
           </ModalFooter>
         </>}</ModalContent>
       </Modal>

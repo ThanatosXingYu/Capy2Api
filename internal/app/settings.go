@@ -26,6 +26,9 @@ type settingsResponse struct {
 	MailAPIKeyConfigured     bool      `json:"mail_api_key_configured"`
 	BrowserPath              string    `json:"browser_path"`
 	BrowserRemoteURL         string    `json:"browser_remote_url"`
+	DevicePoolEnabled        bool      `json:"device_pool_enabled"`
+	DevicePoolSize           int       `json:"device_pool_size"`
+	DeviceImage              string    `json:"device_image"`
 	AuditDebugEnabled        bool      `json:"audit_debug_enabled"`
 	SystemPromptEnabled      bool      `json:"system_prompt_enabled"`
 	SystemPrompt             string    `json:"system_prompt"`
@@ -33,7 +36,7 @@ type settingsResponse struct {
 	RequestTimeoutSecs       int       `json:"request_timeout_seconds"`
 	AuditRetentionDays       int       `json:"audit_retention_days"`
 	AuditDetailRetentionDays int       `json:"audit_detail_retention_days"`
-	DefaultPassword          bool      `json:"default_password"`
+	PasswordConfigured       bool      `json:"password_configured"`
 	LoadedAt                 time.Time `json:"loaded_at"`
 }
 
@@ -51,6 +54,9 @@ type updateSettingsRequest struct {
 	MailAPIKey               *string `json:"mail_api_key"`
 	BrowserPath              *string `json:"browser_path"`
 	BrowserRemoteURL         *string `json:"browser_remote_url"`
+	DevicePoolEnabled        *bool   `json:"device_pool_enabled"`
+	DevicePoolSize           *int    `json:"device_pool_size"`
+	DeviceImage              *string `json:"device_image"`
 	AdminPassword            *string `json:"admin_password"`
 	AuditDebugEnabled        *bool   `json:"audit_debug_enabled"`
 	SystemPromptEnabled      *bool   `json:"system_prompt_enabled"`
@@ -126,7 +132,17 @@ func handleUpdateSettings(config *ConfigManager) http.HandlerFunc {
 		if request.BrowserRemoteURL != nil {
 			updated.BrowserRemoteURL = *request.BrowserRemoteURL
 		}
-		if request.AdminPassword != nil {
+		if request.DevicePoolEnabled != nil {
+			enabled := *request.DevicePoolEnabled
+			updated.DevicePoolEnabled = &enabled
+		}
+		if request.DevicePoolSize != nil {
+			updated.DevicePoolSize = *request.DevicePoolSize
+		}
+		if request.DeviceImage != nil {
+			updated.DeviceImage = *request.DeviceImage
+		}
+		if request.AdminPassword != nil && strings.TrimSpace(*request.AdminPassword) != "" {
 			updated.AdminPassword = *request.AdminPassword
 		}
 		if request.AuditDebugEnabled != nil {
@@ -177,12 +193,13 @@ func writeSettingsResponse(w http.ResponseWriter, status int, snapshot ConfigSna
 		ProxyURL: snapshot.ProxyURL, CloudOnly: snapshot.CloudOnly, CapyDeviceID: snapshot.CapyDeviceID,
 		MailAPIBaseURL: snapshot.MailAPIBaseURL, MailAPIKeyConfigured: mailAPIKeyConfigured(snapshot),
 		BrowserPath: snapshot.BrowserPath, BrowserRemoteURL: snapshot.BrowserRemoteURL,
-		AuditDebugEnabled: snapshot.AuditDebugEnabled,
+		DevicePoolEnabled: devicePoolEnabled(snapshot.Config), DevicePoolSize: snapshot.DevicePoolSize, DeviceImage: snapshot.DeviceImage,
+		AuditDebugEnabled:   snapshot.AuditDebugEnabled,
 		SystemPromptEnabled: snapshot.SystemPromptEnabled, SystemPrompt: snapshot.SystemPrompt,
 		DefaultSystemPrompt: defaultSystemPrompt,
 		RequestTimeoutSecs:  snapshot.RequestTimeoutSecs,
-		AuditRetentionDays: snapshot.AuditRetentionDays, AuditDetailRetentionDays: snapshot.AuditDetailRetentionDays,
-		DefaultPassword: defaultAdminPasswordActive(snapshot.AdminPassword), LoadedAt: snapshot.LoadedAt,
+		AuditRetentionDays:  snapshot.AuditRetentionDays, AuditDetailRetentionDays: snapshot.AuditDetailRetentionDays,
+		PasswordConfigured: adminPasswordConfigured(snapshot.AdminPassword), LoadedAt: snapshot.LoadedAt,
 	})
 }
 

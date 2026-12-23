@@ -23,6 +23,17 @@ type API struct {
 	mail         *MailClient
 	registration *RegistrationService
 	jobs         *AccountJobManager
+	devicePool   *DevicePool
+}
+
+func (a *API) SetDevicePool(pool *DevicePool) {
+	a.devicePool = pool
+}
+
+func (a *API) triggerDevicePool() {
+	if a.devicePool != nil {
+		a.devicePool.Trigger()
+	}
 }
 
 func NewAPI(store *Store, capy *CapyClient, models *ModelRouter, proxy *Proxy, config *ConfigManager) *API {
@@ -105,6 +116,7 @@ func (a *API) HandleAccountCredentialExport(w http.ResponseWriter, r *http.Reque
 		}
 		account.Credentials.ClientCookie = clientCookie
 		account.Credentials.SessionID = sessionID
+		account.Credentials.LoginPassword = ""
 		bundle.Accounts = append(bundle.Accounts, accountCredentialBundleItem{
 			Name: account.Name, Note: account.Note, Enabled: account.Enabled, User: account.User, Credentials: account.Credentials,
 		})
@@ -171,7 +183,7 @@ func (a *API) HandleAccountCredentialImport(w http.ResponseWriter, r *http.Reque
 		synced, syncErr := a.capy.Sync(r.Context(), view.ID)
 		if syncErr != nil {
 			view, _ = a.store.UpdateAccount(view.ID, func(stored *Account) error {
-				stored.Status = "error"
+				stored.Status = accountStatusForError(syncErr)
 				stored.LastError = syncErr.Error()
 				return nil
 			})
@@ -182,6 +194,7 @@ func (a *API) HandleAccountCredentialImport(w http.ResponseWriter, r *http.Reque
 		result.Data = append(result.Data, view)
 		result.Imported++
 	}
+	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -231,13 +244,15 @@ func (a *API) HandleAccountLoginImport(w http.ResponseWriter, r *http.Request) {
 	synced, syncErr := a.capy.Sync(r.Context(), view.ID)
 	if syncErr != nil {
 		view, _ = a.store.UpdateAccount(view.ID, func(stored *Account) error {
-			stored.Status = "error"
+			stored.Status = accountStatusForError(syncErr)
 			stored.LastError = syncErr.Error()
 			return nil
 		})
+		a.triggerDevicePool()
 		writeJSON(w, http.StatusOK, view)
 		return
 	}
+	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, synced)
 }
 
@@ -343,6 +358,25 @@ func (a *API) HandleAccountJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, job)
 }
 
+func (a *API) HandleDevicePool(w http.ResponseWriter, _ *http.Request) {
+	if a.devicePool == nil {
+		writeJSON(w, http.StatusOK, DevicePoolStatus{
+			Error: "设备池尚未初始化", Containers: []DevicePoolContainer{}, UpdatedAt: time.Now().UTC(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, a.devicePool.Status())
+}
+
+func (a *API) HandleDevicePoolReconcile(w http.ResponseWriter, _ *http.Request) {
+	if a.devicePool == nil {
+		writeJSON(w, http.StatusServiceUnavailable, errorResponse{Error: "设备池尚未初始化"})
+		return
+	}
+	a.devicePool.Trigger()
+	writeJSON(w, http.StatusAccepted, a.devicePool.Status())
+}
+
 func (a *API) HandleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		Name    *string `json:"name"`
@@ -366,7 +400,7 @@ func (a *API) HandleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 				account.Status = "active"
 				account.LastError = ""
 			}
-			if !*request.Enabled {
+			if !*request.Enabled && !isBannedAccount(*account) {
 				account.Status = "paused"
 			}
 		}
@@ -376,6 +410,7 @@ func (a *API) HandleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, view)
 }
 
@@ -384,6 +419,7 @@ func (a *API) HandleAccountDelete(w http.ResponseWriter, r *http.Request) {
 		writeStoreError(w, err)
 		return
 	}
+	a.triggerDevicePool()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -393,6 +429,17 @@ func (a *API) HandleErrorAccountsDelete(w http.ResponseWriter, _ *http.Request) 
 		writeStoreError(w, err)
 		return
 	}
+	a.triggerDevicePool()
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": len(accountIDs)})
+}
+
+func (a *API) HandleBannedAccountsDelete(w http.ResponseWriter, _ *http.Request) {
+	accountIDs, err := a.store.DeleteBannedAccounts()
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, map[string]int{"deleted": len(accountIDs)})
 }
 
@@ -401,13 +448,15 @@ func (a *API) HandleAccountSync(w http.ResponseWriter, r *http.Request) {
 	view, err := a.capy.Sync(r.Context(), accountID)
 	if err != nil {
 		_, _ = a.store.UpdateAccount(accountID, func(account *Account) error {
-			account.Status = "error"
+			account.Status = accountStatusForError(err)
 			account.LastError = err.Error()
 			return nil
 		})
+		a.triggerDevicePool()
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: err.Error()})
 		return
 	}
+	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, view)
 }
 

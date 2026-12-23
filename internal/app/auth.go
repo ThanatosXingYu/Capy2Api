@@ -33,7 +33,58 @@ func NewAdminAuth(config *ConfigManager) *AdminAuth {
 	return &AdminAuth{config: config, sessions: map[string]adminSession{}, attempts: map[string]loginAttempt{}}
 }
 
+func (a *AdminAuth) passwordConfigured() bool {
+	return adminPasswordConfigured(a.config.Snapshot().AdminPassword)
+}
+
+func (a *AdminAuth) HandleSetup(w http.ResponseWriter, r *http.Request) {
+	if a.passwordConfigured() {
+		writeJSON(w, http.StatusConflict, errorResponse{Error: "管理密码已经设置，请直接登录"})
+		return
+	}
+	ip := clientIP(r)
+	if !a.allowAttempt(ip) {
+		writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "too many attempts; try again later"})
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	var request struct {
+		Password string `json:"password"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || ensureJSONEOF(decoder) != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid request body"})
+		return
+	}
+	password := request.Password
+	if len(password) < 6 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "管理密码至少需要 6 位"})
+		return
+	}
+	if len([]byte(password)) > 72 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "管理密码不能超过 72 字节"})
+		return
+	}
+	updated := a.config.Snapshot().Config
+	updated.AdminPassword = password
+	if err := a.config.Update(updated); err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+	a.clearFailures(ip)
+	if _, err := a.issueSession(w, r); err != nil {
+		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "could not create session"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+}
+
 func (a *AdminAuth) HandleLogin(w http.ResponseWriter, r *http.Request) {
+	if !a.passwordConfigured() {
+		writeJSON(w, http.StatusConflict, errorResponse{Error: "系统尚未设置管理密码，请先完成首次设置"})
+		return
+	}
 	ip := clientIP(r)
 	if !a.allowAttempt(ip) {
 		writeJSON(w, http.StatusTooManyRequests, errorResponse{Error: "too many login attempts; try again later"})
@@ -55,10 +106,18 @@ func (a *AdminAuth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.clearFailures(ip)
-	tokenBytes := make([]byte, 32)
-	if _, err := rand.Read(tokenBytes); err != nil {
+	expires, err := a.issueSession(w, r)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "could not create session"})
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "expires_at": expires})
+}
+
+func (a *AdminAuth) issueSession(w http.ResponseWriter, r *http.Request) (time.Time, error) {
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return time.Time{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
 	expires := time.Now().Add(12 * time.Hour)
@@ -71,7 +130,7 @@ func (a *AdminAuth) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		Secure: requestIsHTTPS(r), SameSite: http.SameSiteStrictMode,
 		Expires: expires, MaxAge: int((12 * time.Hour).Seconds()),
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "expires_at": expires})
+	return expires, nil
 }
 
 func (a *AdminAuth) HandleLogout(w http.ResponseWriter, r *http.Request) {
@@ -89,7 +148,11 @@ func (a *AdminAuth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *AdminAuth) HandleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": a.Authenticated(r)})
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"authenticated":       a.Authenticated(r),
+		"setup_required":      !a.passwordConfigured(),
+		"password_configured": a.passwordConfigured(),
+	})
 }
 
 func (a *AdminAuth) Authenticated(r *http.Request) bool {

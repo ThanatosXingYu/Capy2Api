@@ -10,7 +10,7 @@ import (
 
 func normalizeAdminPassword(password string) (string, bool, error) {
 	if strings.TrimSpace(password) == "" {
-		return "", false, errors.New("admin_password must not be empty")
+		return "", false, nil
 	}
 	if adminPasswordIsHash(password) {
 		return password, false, nil
@@ -35,6 +35,6 @@ func adminPasswordMatches(hash, password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
-func defaultAdminPasswordActive(hash string) bool {
-	return adminPasswordMatches(hash, defaultAdminPassword)
+func adminPasswordConfigured(hash string) bool {
+	return strings.TrimSpace(hash) != ""
 }

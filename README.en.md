@@ -10,10 +10,11 @@ Capy2Api exposes Capy web accounts through an OpenAI-compatible API for external
 > This project is intended for use only in trusted network environments. Before deploying or using it, carefully assess the following security risks:
 
 - **Plain HTTP by default**: Capy2Api does not provide TLS. Prompts, source code, responses, and API keys may be transmitted in plain text between clients and the service. The default listen address, `:9487`, may also expose the service to other devices on the same network. For anything beyond local-only use, you must configure an HTTPS reverse proxy, a firewall, and strict access controls.
-- **Insecure default administrator password**: The initial administrator password is `capy2api`. Although the OpenAI-compatible API requires a generated API key, anyone who can reach the service and knows the default password may access the management console. Change the password immediately after the first login and protect all issued API keys.
-- **Sensitive local data**: Capy `__client` cookies and session IDs are encrypted at rest with AES-256-GCM, API keys are stored as SHA-256 digests, and the administrator password is stored as a bcrypt hash. However, `config.json` still contains the `encryption_key`. Any process or user with access to both `config.json` and `data/` can decrypt the stored Capy login state. Restrict access to these files and back them up together securely.
+- **First-visit administrator password setup**: No administrator password is configured by default. The first visit to the console requires setting an administrator password of at least 6 characters before signing in. The OpenAI-compatible API still requires a generated API key; protect the administrator password, issued API keys, and Docker Socket access.
+- **Docker Socket grants host-level power**: The automatic device pool needs `/var/run/docker.sock` mounted into the gateway container so it can create and remove device containers. Anyone who compromises the gateway container or management console can control the host Docker daemon. Never expose the gateway directly to the public internet and restrict management sessions.
+- **Sensitive local data**: Capy `__client` cookies, session IDs, account login passwords, and the API key plaintext retained for console re-copy are encrypted at rest with AES-256-GCM. API keys also keep a SHA-256 digest for authentication, and the administrator password is stored only as a bcrypt hash. However, `config.json` still contains the `encryption_key`. Any process or user with access to both `config.json` and `data/` can decrypt stored Capy login state, login passwords, and API key plaintext. Restrict access to these files and back them up together securely.
 - **Audit logs may contain request content**: The SQLite database records request and response bodies when audit debug mode is enabled, and always records upstream error responses. These records may contain prompts, source code, personal data, or other secrets. Restrict database access, limit backup scope, and clean up records according to your data-retention requirements.
-- **Account jobs store plaintext passwords**: Result files under `data/account-jobs/<job_id>.json` keep each mailbox password in plaintext so you can download and migrate accounts; the device container volume also stores Capy client login state. Restrict access to these files and never commit them or share them over insecure channels.
+- **Account jobs and device containers store plaintext credentials**: Result files under `data/account-jobs/<job_id>.json` expose each mailbox password in plaintext when an administrator opens job details or downloads JSON/CSV, to support migration and safekeeping. Automatic device pool containers receive `CAPY_EMAIL` and `CAPY_PASSWORD` as environment variables, visible through `docker inspect` to anyone with host Docker access. Restrict task files, Docker permissions, and container volumes; never commit them or share them over insecure channels.
 - **Unofficial compatibility implementation**: This project calls Capy's internal web API and Clerk sign-in service. It is not an official Capy client or supported integration. Upstream protocol changes may break the service at any time, and usage may result in account restrictions or bans.
 
 **Disclaimer**: This project is for learning and research only. It is not affiliated with or endorsed by Capy. You are responsible for evaluating the risks, complying with Capy's terms of service and applicable law, and accepting responsibility for account bans, data exposure, charges, or other losses.
@@ -23,17 +24,20 @@ Capy2Api exposes Capy web accounts through an OpenAI-compatible API for external
 ## Features
 
 - Manual Capy login import: paste the `__client` cookie from a browser signed in to `https://capy.ai/new`; Capy2Api validates the Clerk session, resolves the active session, and stores the login state encrypted
-- Automatic account registration: uses the JesusMail API for verification codes and a desktop Chrome instance to complete Capy sign-up, Turnstile verification, email verification, and onboarding
-- Bulk credential import: paste or upload mailbox/password pairs and sign in through Clerk, then synchronize accounts without copying browser cookies
-- Background account jobs: run batch registration and imports serially, stream progress, store plaintext mailbox credentials, and download JSON/CSV results; job results persist under `data/account-jobs/` and remain available after restart
+- Account management: the automatic registration button is currently a placeholder and does not start registrations; manual login import, bulk credential import, one-click refresh, and one-click deletion of banned accounts remain available
+- Bulk credential import: paste or upload mailbox/password pairs and sign in through Clerk, then synchronize accounts without copying browser cookies; successful imports store the login password encrypted for the automatic device pool
+- Background account jobs: task logs stay collapsed in a task list below the accounts table; expand the list, open a detail dialog with plaintext mailbox passwords, or download JSON/CSV. Results persist under `data/account-jobs/` and remain available after restart
+- Account status: status column distinguishes normal, paused, error, and banned; one-click refresh updates all accounts, and one-click banned-account deletion also cleans up pooled device containers and volumes
 - Account synchronization: reads the Capy profile, preferred organization, model catalog, paired devices, billing balance, and usage routes
-- Device execution: selects a connected paired device automatically, or uses `capy_device_id` / `cloud_only` from settings; a ready-to-run device container is included so you do not need to download the Capy desktop client on the host
+- Automatic device pool: enabled by default with up to 3 device containers for eligible accounts that have saved login passwords; when an account is banned or becomes ineligible, its container is removed, the next eligible account is selected, and a fresh volume and device registration are created. Manual `capy_device_id`, `cloud_only`, or standalone device containers remain supported
 - OpenAI-compatible endpoints: `/v1/models`, `/v1/chat/completions`, and `/v1/responses`; `/v1/completions` and `/v1/embeddings` return `400 unsupported_endpoint`
 - Streaming proxy: streams reasoning and content as SSE in real time and records input, output, cached, and reasoning tokens from Capy assistant events
 - Multi-account routing: supports per-request random routing or sticky per-key, per-model account filling
+- Free model defaults: detects free models automatically (Ads models or models whose input and output pricing are both zero, such as the three Ads models and `particle/particle-1`), enables only free models by default, lists them first with green badges, and leaves paid models disabled but visible for manual enablement
 - Account credential migration: exports a v2 credential bundle from Accounts and imports it on another device before synchronizing the account
-- API keys: stores SHA-256 digests only and supports model allowlists, revocation, restoration, and expiration
-- Management security: bcrypt password hashing, HttpOnly and SameSite sessions, login rate limiting, and AES-256-GCM encryption for stored Capy login state
+- Key management: shows the `/v1`, `/v1/chat/completions`, `/v1/responses`, and `/v1/models` base URLs/endpoints; new keys preselect currently enabled free models, and the plaintext secret can be copied again from the key list after creation (stored with AES-256-GCM)
+- API keys: keep a SHA-256 digest for authentication and support model allowlists, revocation, restoration, and expiration; keys created before this upgrade have no stored plaintext copy and must be recreated to be copyable
+- Management security: first-visit password setup, bcrypt hashing, HttpOnly and SameSite sessions, login rate limiting, and AES-256-GCM encryption for Capy login state and account login passwords
 - Dashboard: request trends, request counts, input/output tokens, success rate, latency, model distribution, and recent requests
 - Single-binary deployment: embeds the React console in the Go service and also provides Docker and Compose configurations
 
@@ -58,33 +62,37 @@ Each API key can choose **Fill** or **Round robin** in Key Management:
 - **Fill** keeps a key on one account for each model and persists the binding. It switches only when the account is disabled, invalid, or unavailable for that model. Different keys are assigned different accounts when possible, and share an account only when there are not enough eligible accounts.
 - **Round robin** randomly selects an eligible account for every request and does not use bindings.
 
-### Automatic Registration and Bulk Import
+### Account Import and Job History
 
-Automatic registration requires a desktop Chrome/Edge instance on a reachable host (headless embedded browsers usually cannot pass Cloudflare Turnstile), a JesusMail API key, and mailboxes that can receive verification codes.
+The **Register automatically (placeholder)** button in **Accounts** is currently a UI placeholder and does not start registration requests. Add Capy accounts with either method below:
 
-1. Create an API key in the JesusMail dashboard, then fill in the JesusMail API URL and key under **System Settings** in Capy2Api.
-2. Start a dedicated Chrome debugging instance. It uses an isolated profile and does not touch your everyday browser windows. On Windows PowerShell:
+1. **Manual login import**: in a browser signed in to `https://capy.ai/new`, copy the full value of the `__client` cookie, then click **Import login state** in Accounts and paste it. A session ID is optional; Capy2Api selects the active session automatically.
+2. **Bulk credential import**: click **Bulk import** in Accounts, then paste or upload lines in formats such as `email password`, `email,password`, or `email----password`. The backend signs in through Clerk and synchronizes the organization, models, and paired devices automatically.
+3. After a successful import, the account login password is stored encrypted with AES-256-GCM in the database and is used only by the automatic device pool to create that account's device container. Accounts without a saved login password are not scheduled by the pool.
+4. When synchronization or a request returns `capy/AccountSuspended`, the account is marked **Banned**. Accounts supports **Refresh all** and **Delete banned accounts**, which removes banned accounts together with their pooled device containers and volumes.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/start-gateway-browser.ps1
-```
-
-The helper starts Chrome remote debugging on port `9340` and a TCP relay on `9338` for a Docker-hosted gateway. If the gateway runs directly on the host, set `browser_remote_url` to `http://127.0.0.1:9340`; if it runs in Docker, set it to `http://host.docker.internal:9338`. Alternatively, leave `browser_remote_url` empty and configure `browser_path` so the backend launches the local browser itself. On Linux, start Chrome with `--remote-debugging-port` and point `browser_remote_url` at it.
-3. Open **Accounts** → **Register accounts automatically** and enter one mailbox per line (batches of 5–10 work well). The backend registers accounts serially, verifies mailbox codes, completes onboarding, and synchronizes the organization, models, and paired devices. The job view shows the plaintext mailbox and randomly generated password, with JSON/CSV download.
-4. For existing credentials, use **Import mailboxes and passwords**, paste or upload lines in `email password` or `email,password` format, and let the backend sign in through Clerk and synchronize the accounts.
-
-Job progress and results persist under `data/account-jobs/<job_id>.json` (directory mode 0700, file mode 0600). Completed jobs remain visible and downloadable after restart; jobs that were still running during a restart are marked as failed and must be resubmitted. Job files contain plaintext passwords, so protect them accordingly.
+Job progress and results persist under `data/account-jobs/<job_id>.json` (directory mode 0700, file mode 0600). The task log is collapsed into a compact list on the Accounts page; expand it, open the detail dialog for plaintext mailbox passwords, or download JSON/CSV. Completed jobs remain available after restart; jobs that were still running during a restart are marked as failed and must be resubmitted. Job files contain plaintext passwords, so protect them accordingly.
 
 > [!IMPORTANT]
-> In testing, registering or signing in through data-center proxies triggered Capy risk controls and returned `capy/AccountSuspended`. Use a stable direct network for registration, Clerk sign-in, and gateway Capy API calls when possible. If you configure `proxy_url` only for Ads model region support, keep gateway and device container egress consistent and evaluate the risk yourself. If using residential proxies, choose a fixed, clean egress.
+> In testing, registering or signing in through data-center proxies triggered Capy risk controls and returned `capy/AccountSuspended`. Use a stable direct network for Clerk sign-in, gateway Capy API calls, and device containers when possible. If you configure `proxy_url` only for Ads model region support, keep gateway and device container egress consistent and evaluate the risk yourself. If using residential proxies, choose a fixed, clean egress.
 
-### Device Machine (No Host Client Download)
+### Automatic Device Pool and Device Containers
 
-The repository includes a device container for hosts that do not want to download the Capy desktop client. `Dockerfile.device` is based on Node + Electron/Xvfb, downloads and runs the official Capy Linux client, signs in through CDP, writes device credentials, and keeps the device tunnel online. After the account is synchronized, the gateway routes requests to that online device.
+The automatic device pool is enabled by default with a target of 3 containers and the default image `capy2api-device:latest`. The gateway creates, starts, and cleans up device containers through the mounted Docker Socket; `docker-compose.yml` mounts `/var/run/docker.sock` into the gateway by default. If your deployment cannot mount the Docker Socket, disable the pool under **System Settings → Automatic device pool**.
+
+- An account is eligible only when it is enabled, has status **Normal**, has an email address and organization ID, and has a decryptable saved login password (written by bulk import).
+- The pool reconciles every 10 seconds and can be triggered immediately with **Refresh device pool** in Accounts. For each selected account it creates container `capy2api-device-<accountID>` and volume `capy2api-device-<accountID>-home`, labeled `capy2api.device-pool=true` and `capy2api.account-id=<accountID>`.
+- Existing healthy containers are kept first; remaining slots prefer accounts without a connected device. After a container starts, the pool triggers account synchronization so the newly registered device becomes online for task routing.
+- When an account is banned, deleted, disabled, or loses its login password, the pool removes its container. Banned or deleted accounts also have their volume removed, and the next eligible account is started with a fresh volume and device registration. If fewer accounts are eligible than the configured size, the pool starts as many as it can.
+- The pool only manages containers carrying the `capy2api.device-pool=true` label and never deletes manually created external device containers such as `capy-device-test` or `capy-client-direct`.
+- Container environment variables include `CAPY_EMAIL` and `CAPY_PASSWORD`, visible through `docker inspect` to anyone with Docker access. Docker Socket access is equivalent to host root; run only on a trusted host and protect the management console.
+
+#### Running Device Containers Manually
+
+If you prefer not to use the automatic device pool, you can still run the repository's device container manually. `Dockerfile.device` is based on Node + Electron/Xvfb, downloads and runs the official Capy Linux client, signs in through CDP, writes device credentials, and keeps the device tunnel online; after the account is synchronized, the gateway routes requests to that online device.
 
 ```bash
-CAPY_EMAIL=your@mail CAPY_PASSWORD='your-password' \
-docker compose --profile device up -d --build device
+CAPY_EMAIL=your@mail CAPY_PASSWORD='your-password' docker compose --profile device up -d --build device
 ```
 
 Windows PowerShell:
@@ -112,7 +120,7 @@ go test ./...
 go run .
 ```
 
-Open `http://localhost:9487`. On first launch, Capy2Api creates `config.json` with a random `encryption_key` and a bcrypt hash of the default administrator password `capy2api`; change the password immediately under **System Settings** after logging in. Plaintext passwords entered through settings or a configuration reload are automatically replaced with bcrypt hashes.
+Open `http://localhost:9487`. On first launch, Capy2Api creates `config.json` with a random `encryption_key` and an empty administrator password. The first visit to the console asks you to set an administrator password of at least 6 characters, signs you in automatically, and stores only a bcrypt hash in the config file. Plaintext passwords entered through settings or a configuration reload are automatically replaced with bcrypt hashes; legacy bcrypt hashes of the old default password `capy2api` are cleared on startup so you must set a new password.
 
 You can also start with the example configuration:
 
@@ -136,7 +144,7 @@ The Compose configuration builds images locally from this repository, so no publ
 docker compose up -d --build
 ```
 
-Open `http://localhost:9487` after the container starts. Data is stored in the local `data/` directory. After the first launch, open the console and change the default password.
+Open `http://localhost:9487` after the container starts. Data is stored in the local `data/` directory. Set the management password on the first console visit. Compose mounts the Docker Socket into the gateway by default so the automatic device pool can start 3 device containers; if you do not want the pool, disable it in Settings or remove the `/var/run/docker.sock` mount from `docker-compose.yml` and set `device_pool_enabled` to `false`.
 
 Build images with custom Docker Hub names:
 
@@ -151,7 +159,7 @@ You can also set `CAPY2API_IMAGE` and `CAPY2API_DEVICE_IMAGE` to choose the imag
 CAPY_EMAIL=your@mail CAPY_PASSWORD='your-password' docker compose --profile device up -d --build
 ```
 
-For automatic registration, start the dedicated Chrome debugging bridge on the host as well:
+The automatic registration button in the console is a placeholder and does not start registrations; use **Bulk import** to add accounts. To call the retained backend automatic registration API, start the dedicated Chrome debugging bridge on the host separately:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/start-gateway-browser.ps1
@@ -159,13 +167,13 @@ powershell -ExecutionPolicy Bypass -File scripts/start-gateway-browser.ps1
 
 ## Usage
 
-1. Sign in to the console and open **Accounts**.
-2. In a browser signed in to `https://capy.ai/new`, open DevTools → Application → Cookies → `https://capy.ai`, copy the full value of the `__client` cookie, then click **Import login state** in Accounts and paste it. A session ID is optional; Capy2Api selects the active session automatically.
-3. Alternatively, skip copying cookies: use **Automatic Registration and Bulk Import** above to register mailboxes or import existing credentials directly in Accounts; completed jobs synchronize the accounts automatically.
-4. To execute tasks on your own machine, sign in to the Capy desktop client with the same account and pair a device (or run the device container above), then click **Sync** in Accounts. The account row shows the organization, online devices, balance, and model count.
+1. Open the console for the first time and set the management password to sign in.
+2. Open **Accounts**. In a browser signed in to `https://capy.ai/new`, open DevTools → Application → Cookies → `https://capy.ai`, copy the full value of the `__client` cookie, click **Import login state**, and paste it. A session ID is optional; Capy2Api selects the active session automatically.
+3. Alternatively, click **Bulk import** and paste or upload mailbox/password pairs to sign in through Clerk and synchronize accounts. Login passwords are stored encrypted so the automatic device pool can start up to 3 device containers. Task logs stay collapsed until expanded; open details or download JSON/CSV when needed.
+4. Check the account status column (**Normal / Banned**, etc.) and click **Refresh all** to synchronize accounts. To clean up banned accounts, click **Delete banned accounts**. The automatic device pool removes a banned account's container and switches to the next eligible account; you can also refresh pool status or run a device container manually.
 5. To move an account to another device, export the v2 credential JSON from Accounts and import it on the target device; the account is matched by user ID and synchronized again.
-6. Open **API Keys** and create an API key for external clients. The plaintext key is displayed only once.
-7. Set the client's base URL to `http://localhost:9487/v1` and use the newly created `sk-capy2-*` API key.
+6. Open **API Keys** to see the base URLs/endpoints for each protocol and create an API key for external clients. New keys preselect the currently enabled free models, and the plaintext secret can be copied again from the key list at any time (keys created before this upgrade must be recreated to be copyable).
+7. Set the client's base URL to `http://localhost:9487/v1` and use the newly created `sk-capy2-*` API key, or choose the appropriate `/v1/chat/completions`, `/v1/responses`, or `/v1/models` endpoint shown in the UI.
 
 The exported credential file contains the Capy `__client` cookie and session ID. Transfer it only through a secure channel, protect it like a password, and delete temporary copies after import.
 
@@ -200,16 +208,19 @@ curl http://localhost:9487/v1/chat/completions \
 | Field | Default | Description |
 |---|---|---|
 | `listen_address` | `:9487` | HTTP listen address; the `PORT` environment variable takes precedence |
-| `data_path` | `data/capy2api.db` | SQLite database containing accounts, API key digests, settings, counters, and audit records |
-| `admin_password` | bcrypt hash of `capy2api` | Management console password; plaintext values are automatically hashed and rewritten |
-| `encryption_key` | Randomly generated on first launch | Capy login state encryption key; do not change or disclose it |
+| `data_path` | `data/capy2api.db` | SQLite database containing accounts, encrypted login passwords, API key digests and encrypted secrets, settings, counters, and audit records |
+| `admin_password` | Empty | Management console password; empty by default and set on the first console visit. Only a bcrypt hash is stored. Legacy hashes of the old default `capy2api` password are cleared on startup |
+| `encryption_key` | Randomly generated on first launch | Encryption key for Capy login state, account login passwords, and API key plaintext; do not change or disclose it |
+| `device_pool_enabled` | `true` | Enables the automatic device pool; requires the gateway container to mount the Docker Socket |
+| `device_pool_size` | `3` | Target number of pooled containers, from 1 to 20; fewer containers start when fewer accounts are eligible |
+| `device_image` | `capy2api-device:latest` | Device container image used by the automatic device pool |
 | `user_agent` | Chrome browser User-Agent | Outbound User-Agent for Clerk and Capy API requests |
 | `capy_api_base_url` | `https://api.capy.ai` | Capy web API base URL |
 | `clerk_api_base_url` | `https://clerk.capy.ai` | Clerk sign-in service base URL |
 | `mail_api_base_url` | `https://mail.qlu.edu.kg` | JesusMail API base URL used to read mailbox verification codes during automatic registration |
 | `mail_api_key` | Empty | JesusMail API key; can also be supplied through `JESUSMAIL_API_KEY` or `CAPY2API_MAIL_API_KEY`. The settings API only returns whether it is configured and never echoes the key |
-| `browser_path` | Empty | Optional local Chrome/Edge/Chromium executable path; common install paths are detected automatically when empty |
-| `browser_remote_url` | Empty | Optional Chrome DevTools remote debugging URL, for example `http://127.0.0.1:9340`, or `http://host.docker.internal:9338` for a Docker gateway using the host relay |
+| `browser_path` | Empty | Optional local Chrome/Edge/Chromium executable path for the retained backend registration API; the console button is currently a placeholder |
+| `browser_remote_url` | Empty | Optional Chrome DevTools remote debugging URL, for example `http://127.0.0.1:9340`, or `http://host.docker.internal:9338` for a Docker gateway using the host relay; used by the retained backend registration API |
 | `capy_client_id` | Randomly generated on first launch | `x-capy-client-id` header value, 16-64 characters |
 | `capy_client_surface` | `web` | `x-capy-client-surface` header value |
 | `capy_client_features` | `message-edit,visual,ads-models,needs-you,tolerant-models` | `x-capy-client-features` header value |
@@ -229,9 +240,10 @@ Set the `CAPY2API_REPOSITORY_URL` environment variable to a GitHub repository UR
 ## Security and Operations
 
 - Do not commit `config.json`, `data/`, or API keys. These paths are included in `.gitignore`.
-- Any public deployment must sit behind an HTTPS reverse proxy and use a password other than the default administrator password.
-- Back up `config.json` and `data/` together. Existing Capy login state cannot be decrypted if the `encryption_key` is lost.
-- `data/account-jobs/*.json` and the device container volume contain plaintext passwords or client login state. Restrict access and avoid leaking them through logs or backups.
+- Any public deployment must sit behind an HTTPS reverse proxy; set a strong management password on the first visit.
+- Back up `config.json` and `data/` together. Existing Capy login state, account login passwords, and API key plaintext cannot be decrypted if the `encryption_key` is lost.
+- `data/account-jobs/*.json` and device container volumes contain plaintext passwords or client login state; `CAPY_PASSWORD` in device container env can be seen via `docker inspect`. Restrict task files, Docker permissions, and volume access, and avoid leaking them through logs or backups.
+- `/var/run/docker.sock` mounted for the automatic device pool is equivalent to host root. Do not expose the console publicly and restrict management sessions that can reach Docker.
 - Expose the dedicated browser debugging port only on localhost or a trusted network, never directly to the public internet.
 - This is not an official Capy project. Before using it, confirm that your request patterns comply with your account plan and the applicable terms of service.
 
@@ -243,4 +255,4 @@ go vet ./...
 cd frontend && npm run build
 ```
 
-The test suite covers Capy login validation and synchronization, credential encryption, API key digests, model routing, non-streaming and streaming Chat Completions and Responses conversion, Capy error mapping, server-side management sessions, and live configuration reloads.
+The test suite covers Capy login validation and synchronization, credential and login-password encryption, API key digests and encrypted secret re-reads, first-visit administrator setup, free model defaults, banned account cleanup, device pool container creation/ban switching/volume cleanup, model routing, non-streaming and streaming Chat Completions and Responses conversion, Capy error mapping, server-side management sessions, and live configuration reloads.

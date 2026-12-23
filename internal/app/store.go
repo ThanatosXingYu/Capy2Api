@@ -30,9 +30,10 @@ type UserInfo struct {
 }
 
 type CapyCredentials struct {
-	ClientCookie string    `json:"client_cookie"`
-	SessionID    string    `json:"session_id,omitempty"`
-	CreatedAt    time.Time `json:"created_at"`
+	ClientCookie  string    `json:"client_cookie"`
+	SessionID     string    `json:"session_id,omitempty"`
+	LoginPassword string    `json:"login_password,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type CapyModelLimits struct {
@@ -235,8 +236,12 @@ func (a Account) View() AccountView {
 	copy(models, a.Models)
 	devices := make([]CapyDevice, len(a.Devices))
 	copy(devices, a.Devices)
+	status := a.Status
+	if strings.EqualFold(strings.TrimSpace(status), "suspended") {
+		status = "banned"
+	}
 	return AccountView{
-		ID: a.ID, Name: a.Name, Note: a.Note, Status: a.Status, Enabled: a.Enabled, User: a.User,
+		ID: a.ID, Name: a.Name, Note: a.Note, Status: status, Enabled: a.Enabled, User: a.User,
 		OrgID: a.OrgID, Models: models, Devices: devices, Billing: a.Billing, Usage: a.Usage,
 		RequestCount: a.RequestCount, InputTokens: a.InputTokens, OutputTokens: a.OutputTokens,
 		CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, LastSyncAt: a.LastSyncAt,
@@ -249,6 +254,7 @@ type APIKey struct {
 	Name             string                        `json:"name"`
 	Prefix           string                        `json:"prefix"`
 	Hash             string                        `json:"hash"`
+	Secret           string                        `json:"secret,omitempty"`
 	Enabled          bool                          `json:"enabled"`
 	AllowedModels    []string                      `json:"allowed_models,omitempty"`
 	RPMLimit         int                           `json:"rpm_limit"`
@@ -287,6 +293,7 @@ type APIKeyView struct {
 	ID               string            `json:"id"`
 	Name             string            `json:"name"`
 	Prefix           string            `json:"prefix"`
+	Secret           string            `json:"secret,omitempty"`
 	Enabled          bool              `json:"enabled"`
 	AllowedModels    []string          `json:"allowed_models,omitempty"`
 	RPMLimit         int               `json:"rpm_limit"`
@@ -624,6 +631,50 @@ func (s *Store) Account(id string) (Account, string, string, error) {
 	return Account{}, "", "", os.ErrNotExist
 }
 
+func (s *Store) SetAccountLoginPassword(accountID, password string) error {
+	accountID = strings.TrimSpace(accountID)
+	password = strings.TrimSpace(password)
+	if accountID == "" || password == "" {
+		return errors.New("account and login password are required")
+	}
+	encrypted, err := s.encrypt(password)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.state.Accounts {
+		if s.state.Accounts[index].ID != accountID {
+			continue
+		}
+		s.state.Accounts[index].Credentials.LoginPassword = encrypted
+		s.state.Accounts[index].UpdatedAt = time.Now().UTC()
+		return s.saveLocked()
+	}
+	return os.ErrNotExist
+}
+
+func (s *Store) AccountLoginPassword(accountID string) (string, error) {
+	s.mu.RLock()
+	encrypted := ""
+	found := false
+	for _, account := range s.state.Accounts {
+		if account.ID == strings.TrimSpace(accountID) {
+			encrypted = account.Credentials.LoginPassword
+			found = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if !found {
+		return "", os.ErrNotExist
+	}
+	if strings.TrimSpace(encrypted) == "" {
+		return "", errors.New("account login password is not saved")
+	}
+	return s.decrypt(encrypted)
+}
+
 func (s *Store) UpdateAccount(id string, update func(*Account) error) (AccountView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -699,6 +750,28 @@ func (s *Store) DeleteErrorAccounts() ([]string, error) {
 	return deleted, nil
 }
 
+func (s *Store) DeleteBannedAccounts() ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]Account, 0, len(s.state.Accounts))
+	deleted := make([]string, 0)
+	for _, account := range s.state.Accounts {
+		if isBannedAccount(account) {
+			deleted = append(deleted, account.ID)
+			continue
+		}
+		kept = append(kept, account)
+	}
+	if len(deleted) == 0 {
+		return deleted, nil
+	}
+	s.state.Accounts = kept
+	if err := s.saveLocked(); err != nil {
+		return nil, err
+	}
+	return deleted, nil
+}
+
 func (s *Store) CreateAPIKey(name string, allowedModels []string, expiresAt *time.Time) (APIKeyView, string, error) {
 	return s.CreateAPIKeyWithLimits(name, allowedModels, expiresAt, 0, 0)
 }
@@ -717,10 +790,14 @@ func (s *Store) CreateAPIKeyWithRouting(name string, allowedModels []string, exp
 	}
 	secret := "sk-capy2-" + base64.RawURLEncoding.EncodeToString(random)
 	digest := sha256.Sum256([]byte(secret))
+	encryptedSecret, err := s.encrypt(secret)
+	if err != nil {
+		return APIKeyView{}, "", err
+	}
 	now := time.Now().UTC()
 	key := APIKey{
 		ID: randomID("key"), Name: strings.TrimSpace(name), Prefix: secret[:18] + "...",
-		Hash: hex.EncodeToString(digest[:]), Enabled: true, AllowedModels: uniqueStrings(allowedModels),
+		Hash: hex.EncodeToString(digest[:]), Secret: encryptedSecret, Enabled: true, AllowedModels: uniqueStrings(allowedModels),
 		RPMLimit: rpmLimit, ConcurrencyLimit: concurrencyLimit, CreatedAt: now, ExpiresAt: expiresAt,
 		RouteStrategy: normalizeRouteStrategy(routeStrategy), RouteBindings: map[string]APIKeyRouteBinding{},
 	}
@@ -733,7 +810,9 @@ func (s *Store) CreateAPIKeyWithRouting(name string, allowedModels []string, exp
 	if err := s.saveLocked(); err != nil {
 		return APIKeyView{}, "", err
 	}
-	return key.View(), secret, nil
+	view := key.View()
+	view.Secret = secret
+	return view, secret, nil
 }
 
 func (s *Store) APIKeys() []APIKeyView {
@@ -746,6 +825,11 @@ func (s *Store) APIKeys() []APIKeyView {
 	}
 	for _, key := range s.state.APIKeys {
 		view := key.View()
+		if strings.TrimSpace(key.Secret) != "" {
+			if secret, err := s.decrypt(key.Secret); err == nil {
+				view.Secret = secret
+			}
+		}
 		for _, binding := range key.RouteBindings {
 			account, exists := accounts[binding.AccountID]
 			route := APIKeyRouteView{

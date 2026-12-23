@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { AlertCircle, ArrowUpCircle, Bug, Check, ExternalLink, Github, KeyRound, Mail, Monitor, Network, RefreshCw, RotateCcw, Save, Settings2, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertCircle, ArrowUpCircle, Bug, Check, ExternalLink, Github, KeyRound, Mail, Monitor, Network, RefreshCw, RotateCcw, Save, Settings2, Trash2 } from 'lucide-react';
 import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Skeleton, Switch, Textarea, useDisclosure } from '@heroui/react';
 import { PageShell, StatusDot } from '../components/PageShell';
 import { useToast } from '../components/Toast';
@@ -8,7 +8,7 @@ import { apiFetch, type AuditCleanupResponse, type SettingsResponse, type Versio
 type SettingsForm = Pick<SettingsResponse,
   'capy_api_base_url' | 'clerk_api_base_url' | 'capy_client_id' | 'capy_client_surface' | 'capy_client_features' |
   'capy_timezone' | 'proxy_url' | 'cloud_only' | 'capy_device_id' | 'mail_api_base_url' |
-  'browser_path' | 'browser_remote_url' | 'audit_debug_enabled' |
+  'browser_path' | 'browser_remote_url' | 'device_pool_enabled' | 'device_pool_size' | 'device_image' | 'audit_debug_enabled' |
   'system_prompt_enabled' | 'system_prompt' | 'request_timeout_seconds' | 'audit_retention_days' | 'audit_detail_retention_days'> & {
   mail_api_key: string;
 };
@@ -17,7 +17,7 @@ type AuditCleanupTarget = 'records' | 'details';
 const emptyForm: SettingsForm = {
   capy_api_base_url: '', clerk_api_base_url: '', capy_client_id: '', capy_client_surface: '', capy_client_features: '',
   capy_timezone: '', proxy_url: '', cloud_only: false, capy_device_id: '', mail_api_base_url: '',
-  browser_path: '', browser_remote_url: '', audit_debug_enabled: false,
+  browser_path: '', browser_remote_url: '', device_pool_enabled: true, device_pool_size: 3, device_image: 'capy2api-device:latest', audit_debug_enabled: false,
   system_prompt_enabled: false, system_prompt: '', request_timeout_seconds: 120,
   audit_retention_days: 30, audit_detail_retention_days: 30, mail_api_key: '',
 };
@@ -36,6 +36,9 @@ function settingsForm(response: SettingsResponse): SettingsForm {
     mail_api_base_url: response.mail_api_base_url,
     browser_path: response.browser_path,
     browser_remote_url: response.browser_remote_url,
+    device_pool_enabled: response.device_pool_enabled,
+    device_pool_size: response.device_pool_size,
+    device_image: response.device_image,
     audit_debug_enabled: response.audit_debug_enabled,
     system_prompt_enabled: response.system_prompt_enabled,
     system_prompt: response.system_prompt,
@@ -130,6 +133,17 @@ export default function SettingsPage() {
       showToast('error', '保存设置失败', message);
       return;
     }
+    if (!Number.isInteger(form.device_pool_size) || form.device_pool_size < 1 || form.device_pool_size > 20) {
+      const message = '设备容器数量必须是 1-20 之间的整数';
+      setError(message);
+      showToast('error', '保存设置失败', message);
+      return;
+    }
+    if (!form.device_image.trim()) {
+      setError('设备镜像不能为空');
+      showToast('error', '保存设置失败', '设备镜像不能为空');
+      return;
+    }
     setSaving(true);
     setSaved(false);
     try {
@@ -213,6 +227,8 @@ export default function SettingsPage() {
     form.proxy_url !== settings?.proxy_url || form.cloud_only !== settings?.cloud_only ||
     form.capy_device_id !== settings?.capy_device_id || form.mail_api_base_url !== settings?.mail_api_base_url ||
     form.browser_path !== settings?.browser_path || form.browser_remote_url !== settings?.browser_remote_url ||
+    form.device_pool_enabled !== settings?.device_pool_enabled || form.device_pool_size !== settings?.device_pool_size ||
+    form.device_image !== settings?.device_image ||
     Boolean(form.mail_api_key) || form.audit_debug_enabled !== settings?.audit_debug_enabled ||
     form.system_prompt_enabled !== settings?.system_prompt_enabled || form.system_prompt !== settings?.system_prompt ||
     form.request_timeout_seconds !== settings?.request_timeout_seconds || form.audit_retention_days !== settings?.audit_retention_days ||
@@ -224,7 +240,6 @@ export default function SettingsPage() {
 
   return (
     <PageShell title="系统设置" description="Capy 接入配置、项目信息与版本更新">
-      {settings?.default_password ? <div className="flex items-start gap-3 rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800" role="alert"><ShieldAlert className="mt-0.5 shrink-0" size={17} /><span>当前仍使用默认管理密码，请在下方设置新密码。</span></div> : null}
       {error ? <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700" role="alert"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</div> : null}
 
       <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
@@ -279,6 +294,21 @@ export default function SettingsPage() {
         </section>
 
         <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
+          <div className="flex items-center gap-3 border-b border-zinc-100 px-5 py-4 sm:px-6"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-50 text-indigo-700"><Monitor size={18} /></span><div><h2 className="text-sm font-semibold text-zinc-900">自动设备池</h2><p className="mt-0.5 text-xs text-zinc-500">自动启动设备容器为账号上线设备；检测到账号被封禁时切换到下一个账号并重新注册设备</p></div></div>
+          <div className="grid gap-5 px-5 py-6 sm:grid-cols-2 sm:px-6">
+            <div className="flex items-center justify-between gap-4 rounded-md border border-zinc-200 px-4 py-3 sm:col-span-2">
+              <div><p className="text-sm font-medium text-zinc-800">启用自动设备池</p><p className="mt-1 text-xs leading-5 text-zinc-500">默认启用并启动 3 个设备容器。需要为网关挂载 /var/run/docker.sock；未挂载时仅显示 Docker 不可用，不影响网关本身。</p></div>
+              <Switch aria-label="启用自动设备池" color="primary" isSelected={form.device_pool_enabled} onValueChange={(selected) => update('device_pool_enabled', selected)}><span className="text-sm text-zinc-600">{form.device_pool_enabled ? '已开启' : '已关闭'}</span></Switch>
+            </div>
+            <Input description="默认 3，范围 1-20" isRequired label="设备容器数量" labelPlacement="outside" max={20} min={1} radius="sm" step={1} type="number" value={String(form.device_pool_size)} onValueChange={(value) => update('device_pool_size', Number(value) || 0)} />
+            <Input description="设备服务镜像，例如 thanatosxingyu/capy2api-device:latest" isRequired label="设备容器镜像" labelPlacement="outside" radius="sm" value={form.device_image} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('device_image', value)} />
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800 sm:col-span-2">
+              设备容器会使用账号邮箱和加密保存的登录密码自动登录 Capy 客户端。账号被封禁后会停止并删除对应设备容器，再选择下一个可用账号自动上线。
+            </div>
+          </div>
+        </section>
+
+        <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
           <div className="flex items-center gap-3 border-b border-zinc-100 px-5 py-4 sm:px-6"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-sky-700"><Mail size={18} /></span><div><h2 className="text-sm font-semibold text-zinc-900">账号注册与 JesusMail</h2><p className="mt-0.5 text-xs text-zinc-500">自动注册账号时读取邮箱验证码，并采集 Capy 登录态</p></div></div>
           <div className="grid gap-5 px-5 py-6 sm:grid-cols-2 sm:px-6">
             <Input isRequired description="JesusMail 公共 API 地址，默认 https://mail.qlu.edu.kg" label="邮箱 API 地址" labelPlacement="outside" radius="sm" value={form.mail_api_base_url} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('mail_api_base_url', value)} />
@@ -328,7 +358,7 @@ export default function SettingsPage() {
 
         <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
           <div className="flex items-center gap-3 border-b border-zinc-100 px-5 py-4 sm:px-6"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-50 text-amber-700"><KeyRound size={18} /></span><div><h2 className="text-sm font-semibold text-zinc-900">敏感凭据</h2><p className="mt-0.5 text-xs text-zinc-500">留空表示保持当前值</p></div></div>
-          <div className="grid gap-5 px-5 py-6 sm:grid-cols-2 sm:px-6"><Input label="新管理密码" labelPlacement="outside" placeholder="至少使用高强度随机密码" radius="sm" type="password" value={adminPassword} onValueChange={(value) => { setAdminPassword(value); setSaved(false); }} /></div>
+          <div className="grid gap-5 px-5 py-6 sm:grid-cols-2 sm:px-6"><Input label="新管理密码" labelPlacement="outside" placeholder="至少 6 位，留空保持当前密码" radius="sm" type="password" value={adminPassword} onValueChange={(value) => { setAdminPassword(value); setSaved(false); }} /></div>
         </section>
 
         <div className="flex flex-col-reverse gap-3 sm:flex-row sm:items-center sm:justify-between"><span className="text-xs text-zinc-400">配置文件：{settings?.data_path ? 'config.json' : '—'}</span><div className="flex items-center justify-end gap-3">{saved ? <span className="flex items-center gap-1.5 text-sm text-emerald-700" role="status"><Check size={16} />已保存</span> : null}<Button color="primary" isDisabled={!isDirty} isLoading={saving} radius="sm" startContent={saving ? null : <Save size={16} />} type="submit">保存设置</Button></div></div>

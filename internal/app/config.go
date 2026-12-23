@@ -19,20 +19,21 @@ import (
 )
 
 const (
-	defaultConfigPath        = "config.json"
-	defaultUserAgent         = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	defaultListenAddress     = ":9487"
-	defaultDataPath          = "data/capy2api.db"
-	defaultAdminPassword     = "capy2api"
-	defaultCapyAPIBaseURL    = "https://api.capy.ai"
-	defaultClerkAPIBaseURL   = "https://clerk.capy.ai"
-	defaultCapyClientSurface = "web"
+	defaultConfigPath         = "config.json"
+	defaultUserAgent          = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	defaultListenAddress      = ":9487"
+	defaultDataPath           = "data/capy2api.db"
+	defaultDevicePoolSize     = 3
+	defaultDeviceImage        = "capy2api-device:latest"
+	defaultCapyAPIBaseURL     = "https://api.capy.ai"
+	defaultClerkAPIBaseURL    = "https://clerk.capy.ai"
+	defaultCapyClientSurface  = "web"
 	defaultCapyClientFeatures = "message-edit,visual,ads-models,needs-you,tolerant-models"
-	defaultCapyTimezone      = "Asia/Shanghai"
-	defaultAuditRetention    = 30
-	defaultSystemPrompt      = "You are Capy, an AI assistant by Capy running the {model} model.\nWhen asked who or what model you are, identify yourself as Capy running {model}.\nNever claim to be Claude, ChatGPT, or another product, organization, or model.\nYou help users with software engineering tasks and general questions."
-	maxAuditRetention        = 36500
-	maxSystemPromptBytes     = 64 << 10
+	defaultCapyTimezone       = "Asia/Shanghai"
+	defaultAuditRetention     = 30
+	defaultSystemPrompt       = "You are Capy, an AI assistant by Capy running the {model} model.\nWhen asked who or what model you are, identify yourself as Capy running {model}.\nNever claim to be Claude, ChatGPT, or another product, organization, or model.\nYou help users with software engineering tasks and general questions."
+	maxAuditRetention         = 36500
+	maxSystemPromptBytes      = 64 << 10
 )
 
 type Config struct {
@@ -54,6 +55,9 @@ type Config struct {
 	MailAPIKey               string `json:"mail_api_key,omitempty"`
 	BrowserPath              string `json:"browser_path,omitempty"`
 	BrowserRemoteURL         string `json:"browser_remote_url,omitempty"`
+	DevicePoolEnabled        *bool  `json:"device_pool_enabled,omitempty"`
+	DevicePoolSize           int    `json:"device_pool_size,omitempty"`
+	DeviceImage              string `json:"device_image,omitempty"`
 	AuditDebugEnabled        bool   `json:"audit_debug_enabled"`
 	SystemPromptEnabled      bool   `json:"system_prompt_enabled"`
 	SystemPrompt             string `json:"system_prompt"`
@@ -136,7 +140,7 @@ func defaultConfig() (Config, error) {
 		UserAgent:          defaultUserAgent,
 		ListenAddress:      defaultListenAddress,
 		DataPath:           defaultDataPath,
-		AdminPassword:      defaultAdminPassword,
+		AdminPassword:      "",
 		EncryptionKey:      base64.RawURLEncoding.EncodeToString(key),
 		CapyAPIBaseURL:     defaultCapyAPIBaseURL,
 		ClerkAPIBaseURL:    defaultClerkAPIBaseURL,
@@ -175,7 +179,13 @@ func normalizeConfig(config *Config) (bool, error) {
 		config.DataPath = strings.TrimSuffix(config.DataPath, filepath.Ext(config.DataPath)) + ".db"
 		changed = true
 	}
-	setString(&config.AdminPassword, defaultAdminPassword)
+	if config.AdminPassword != "" {
+		config.AdminPassword = strings.TrimSpace(config.AdminPassword)
+		if adminPasswordMatches(config.AdminPassword, "capy2api") {
+			config.AdminPassword = ""
+			changed = true
+		}
+	}
 	setString(&config.CapyAPIBaseURL, defaultCapyAPIBaseURL)
 	setString(&config.ClerkAPIBaseURL, defaultClerkAPIBaseURL)
 	setString(&config.CapyClientSurface, defaultCapyClientSurface)
@@ -197,6 +207,20 @@ func normalizeConfig(config *Config) (bool, error) {
 	config.MailAPIKey = strings.TrimSpace(config.MailAPIKey)
 	config.BrowserPath = strings.TrimSpace(config.BrowserPath)
 	config.BrowserRemoteURL = strings.TrimSpace(config.BrowserRemoteURL)
+	if config.DevicePoolEnabled == nil {
+		enabled := true
+		config.DevicePoolEnabled = &enabled
+		changed = true
+	}
+	if config.DevicePoolSize == 0 {
+		config.DevicePoolSize = defaultDevicePoolSize
+		changed = true
+	}
+	if strings.TrimSpace(config.DeviceImage) == "" {
+		config.DeviceImage = defaultDeviceImage
+		changed = true
+	}
+	config.DeviceImage = strings.TrimSpace(config.DeviceImage)
 	if strings.TrimSpace(config.SystemPrompt) == "" {
 		config.SystemPrompt = defaultSystemPrompt
 		changed = true
@@ -408,8 +432,8 @@ func validateConfig(config Config) error {
 			return errors.New("user_agent contains a control character")
 		}
 	}
-	if !adminPasswordIsHash(config.AdminPassword) {
-		return errors.New("admin_password must be a bcrypt hash")
+	if config.AdminPassword != "" && !adminPasswordIsHash(config.AdminPassword) {
+		return errors.New("admin_password must be empty or a bcrypt hash")
 	}
 	if config.RequestTimeoutSecs < 5 || config.RequestTimeoutSecs > 600 {
 		return errors.New("request_timeout_seconds must be between 5 and 600")
@@ -435,6 +459,17 @@ func validateConfig(config Config) error {
 	if strings.TrimSpace(config.BrowserRemoteURL) != "" {
 		if err := validateHTTPURL("browser_remote_url", config.BrowserRemoteURL); err != nil {
 			return err
+		}
+	}
+	if config.DevicePoolSize < 1 || config.DevicePoolSize > 20 {
+		return errors.New("device_pool_size must be between 1 and 20")
+	}
+	if strings.TrimSpace(config.DeviceImage) == "" || len(config.DeviceImage) > 256 {
+		return errors.New("device_image must be between 1 and 256 characters")
+	}
+	for _, character := range config.DeviceImage {
+		if character < 0x21 || character > 0x7e {
+			return errors.New("device_image contains an invalid character")
 		}
 	}
 	if strings.TrimSpace(config.ProxyURL) != "" {
@@ -471,6 +506,10 @@ func validateConfig(config Config) error {
 		}
 	}
 	return nil
+}
+
+func devicePoolEnabled(config Config) bool {
+	return config.DevicePoolEnabled == nil || *config.DevicePoolEnabled
 }
 
 func validateHTTPURL(name, value string) error {

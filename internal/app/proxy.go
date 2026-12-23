@@ -14,10 +14,11 @@ import (
 )
 
 type Proxy struct {
-	config *ConfigManager
-	store  *Store
-	router *ModelRouter
-	capy   *CapyClient
+	config   *ConfigManager
+	store    *Store
+	router   *ModelRouter
+	capy     *CapyClient
+	onBanned func()
 }
 
 type tokenUsage struct {
@@ -113,11 +114,11 @@ type capyEmitter interface {
 
 type noopEmitter struct{}
 
-func (noopEmitter) Reasoning(string) error             { return nil }
-func (noopEmitter) Content(string) error               { return nil }
-func (noopEmitter) Started() bool                      { return false }
-func (noopEmitter) WriteError(*capyRunError) error     { return nil }
-func (noopEmitter) Finish(string, tokenUsage) error    { return nil }
+func (noopEmitter) Reasoning(string) error          { return nil }
+func (noopEmitter) Content(string) error            { return nil }
+func (noopEmitter) Started() bool                   { return false }
+func (noopEmitter) WriteError(*capyRunError) error  { return nil }
+func (noopEmitter) Finish(string, tokenUsage) error { return nil }
 
 func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey) {
 	started := time.Now()
@@ -250,7 +251,9 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	jam, err := p.capy.CreateJam(requestContext, route.Account.ID, route.Account.OrgID, route.Model.ID, reasoningMode, prompt, deviceID)
 	if err != nil {
 		runErr := p.mapCapyError(err)
-		if capyCredentialsUnavailable(err) {
+		if runErr.Code == "account_suspended" || accountSuspendedError(err) {
+			p.markAccountBanned(route.Account.ID, runErr.Message)
+		} else if capyCredentialsUnavailable(err) {
 			p.failAccount(route.Account.ID, runErr.Message, true)
 		}
 		audit.Error = runErr.Message
@@ -276,6 +279,9 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 	result, runErr := p.runCapyJam(requestContext, route, jam.ID, emitter, markFirstToken)
 	if runErr != nil {
+		if runErr.Code == "account_suspended" {
+			p.markAccountBanned(route.Account.ID, runErr.Message)
+		}
 		audit.Error = runErr.Message
 		if streaming && emitter.Started() {
 			_ = emitter.WriteError(runErr)
@@ -512,6 +518,14 @@ func (p *Proxy) mapCapyError(err error) *capyRunError {
 	if capyCredentialsUnavailable(err) {
 		return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
 	}
+	if accountSuspendedError(err) {
+		message := "Capy 账号已被封禁 (AccountSuspended)"
+		var apiError *capyAPIError
+		if errors.As(err, &apiError) && strings.TrimSpace(apiError.Message) != "" {
+			message = apiError.Message
+		}
+		return &capyRunError{Status: http.StatusForbidden, Code: "account_suspended", Message: message}
+	}
 	var apiError *capyAPIError
 	if errors.As(err, &apiError) {
 		status := http.StatusBadGateway
@@ -540,7 +554,7 @@ func mapCapyErrorStatus(code string) int {
 	switch strings.ToLower(strings.TrimSpace(code)) {
 	case "insufficient_credits":
 		return http.StatusTooManyRequests
-	case "region_unsupported":
+	case "region_unsupported", "capy/accountsuspended", "account_suspended", "accountsuspended":
 		return http.StatusForbidden
 	case "modelselection.rejected", "model_not_found", "invalid_request":
 		return http.StatusBadRequest
@@ -557,12 +571,33 @@ func capyErrorCode(code string) string {
 		return "insufficient_quota"
 	case "region_unsupported":
 		return "region_unsupported"
+	case "capy/accountsuspended", "account_suspended", "accountsuspended":
+		return "account_suspended"
 	case "modelselection.rejected":
 		return "model_not_found"
 	case "":
 		return "upstream_error"
 	default:
 		return code
+	}
+}
+
+func (p *Proxy) SetAccountBannedHook(hook func()) {
+	p.onBanned = hook
+}
+
+func (p *Proxy) markAccountBanned(accountID, reason string) {
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		account.Status = "banned"
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark banned account %s: %v", accountID, err)
+		return
+	}
+	if p.onBanned != nil {
+		p.onBanned()
 	}
 }
 

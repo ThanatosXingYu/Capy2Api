@@ -73,15 +73,15 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			map[string]any{
 				"id": testAdsModel, "name": "DeepSeek V4.1 Flash Ads", "provider": "deepseek",
 				"efforts": []string{"low", "medium", "high", "max"}, "defaultEffort": "max",
-				"limits": map[string]any{"context": 128000, "output": 8192},
+				"limits":  map[string]any{"context": 128000, "output": 8192},
 				"pricing": map[string]any{"input": 0, "output": 0, "cacheRead": 0},
-				"ads": true, "optionalAds": false, "unavailable": nil,
+				"ads":     true, "optionalAds": false, "unavailable": nil,
 			},
 			map[string]any{
 				"id": "paid/model", "name": "Paid Model", "provider": "openai",
 				"efforts": []string{"low", "high"}, "defaultEffort": "low",
 				"limits": map[string]any{"context": 64000, "output": 4096},
-				"ads": false, "unavailable": nil,
+				"ads":    false, "unavailable": nil,
 			},
 		})
 	})
@@ -149,7 +149,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			}
 			items = append(items, map[string]any{
 				"id": "evt_2", "jamId": "jam_1", "kind": "error", "state": "failed",
-				"payload": map[string]any{"code": code, "message": message, "retryable": false},
+				"payload":   map[string]any{"code": code, "message": message, "retryable": false},
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
 		default:
@@ -276,6 +276,12 @@ func TestConfigDefaultsUseCapyAndPort9487(t *testing.T) {
 	if snapshot.ProxyURL != "" || snapshot.CloudOnly {
 		t.Fatalf("unexpected proxy/cloud defaults: %q %v", snapshot.ProxyURL, snapshot.CloudOnly)
 	}
+	if snapshot.AdminPassword != "" {
+		t.Fatalf("default admin password should be empty: %q", snapshot.AdminPassword)
+	}
+	if !devicePoolEnabled(snapshot.Config) || snapshot.DevicePoolSize != 3 || snapshot.DeviceImage != defaultDeviceImage {
+		t.Fatalf("unexpected device pool defaults: %+v", snapshot.Config)
+	}
 	updated := snapshot.Config
 	updated.ProxyURL = "not a url"
 	if err := config.Update(updated); err == nil {
@@ -313,13 +319,109 @@ func TestStoreEncryptsCapyCredentialsAndHashesAPIKeys(t *testing.T) {
 	if keyView.Prefix == "" || keyView.Prefix == secret {
 		t.Fatalf("unexpected API key prefix: %q", keyView.Prefix)
 	}
+	keys := env.store.APIKeys()
+	if len(keys) != 1 || keys[0].Secret != secret {
+		t.Fatalf("API key secret was not stored for re-copy: %+v", keys)
+	}
+	if err := env.store.SetAccountLoginPassword(view.ID, "login-secret"); err != nil {
+		t.Fatalf("SetAccountLoginPassword: %v", err)
+	}
+	if password, err := env.store.AccountLoginPassword(view.ID); err != nil || password != "login-secret" {
+		t.Fatalf("AccountLoginPassword = %q, %v", password, err)
+	}
 	data, err := os.ReadFile(env.config.Snapshot().DataPath)
 	if err != nil {
 		t.Fatalf("read database: %v", err)
 	}
-	for _, forbidden := range []string{"secret-client-cookie", "secret-session-id", secret} {
+	for _, forbidden := range []string{"secret-client-cookie", "secret-session-id", secret, "login-secret"} {
 		if bytes.Contains(data, []byte(forbidden)) {
 			t.Fatalf("database contains plaintext secret %q", forbidden)
+		}
+	}
+}
+
+func TestAdminPasswordFirstTimeSetup(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	if snapshot := env.config.Snapshot(); snapshot.AdminPassword != "" {
+		t.Fatalf("default admin password should be empty: %q", snapshot.AdminPassword)
+	}
+	auth := NewAdminAuth(env.config)
+	statusRecorder := httptest.NewRecorder()
+	auth.HandleStatus(statusRecorder, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+	if statusRecorder.Code != http.StatusOK || !strings.Contains(statusRecorder.Body.String(), `"setup_required":true`) {
+		t.Fatalf("unexpected initial auth status: %d %s", statusRecorder.Code, statusRecorder.Body.String())
+	}
+	loginRecorder := httptest.NewRecorder()
+	auth.HandleLogin(loginRecorder, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"password":"capy2api"}`)))
+	if loginRecorder.Code != http.StatusConflict {
+		t.Fatalf("login before setup status = %d, want 409", loginRecorder.Code)
+	}
+	setupRecorder := httptest.NewRecorder()
+	auth.HandleSetup(setupRecorder, httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"password":"new-secret-123"}`)))
+	if setupRecorder.Code != http.StatusOK {
+		t.Fatalf("setup status = %d, body = %s", setupRecorder.Code, setupRecorder.Body.String())
+	}
+	stored := env.config.Snapshot().AdminPassword
+	if stored == "" || stored == "new-secret-123" || !adminPasswordMatches(stored, "new-secret-123") {
+		t.Fatalf("admin password was not hashed after setup")
+	}
+	if adminPasswordMatches(stored, "capy2api") {
+		t.Fatal("old default password still matches")
+	}
+	cookies := setupRecorder.Result().Cookies()
+	authRequest := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
+	for _, cookie := range cookies {
+		authRequest.AddCookie(cookie)
+	}
+	authenticatedRecorder := httptest.NewRecorder()
+	auth.HandleStatus(authenticatedRecorder, authRequest)
+	if !strings.Contains(authenticatedRecorder.Body.String(), `"authenticated":true`) || !strings.Contains(authenticatedRecorder.Body.String(), `"setup_required":false`) {
+		t.Fatalf("unexpected post-setup auth status: %s", authenticatedRecorder.Body.String())
+	}
+	secondSetup := httptest.NewRecorder()
+	auth.HandleSetup(secondSetup, httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"password":"another-secret"}`)))
+	if secondSetup.Code != http.StatusConflict {
+		t.Fatalf("second setup status = %d, want 409", secondSetup.Code)
+	}
+	loginRecorder = httptest.NewRecorder()
+	auth.HandleLogin(loginRecorder, httptest.NewRequest(http.MethodPost, "/api/auth/login", strings.NewReader(`{"password":"new-secret-123"}`)))
+	if loginRecorder.Code != http.StatusOK {
+		t.Fatalf("login after setup status = %d, body = %s", loginRecorder.Code, loginRecorder.Body.String())
+	}
+}
+
+func TestDeleteBannedAccountsOnly(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	views := make([]AccountView, 0, 4)
+	for _, status := range []string{"active", "banned", "suspended", "error"} {
+		view, err := env.store.ImportAccountCredentials(Account{
+			Name: status, Enabled: true, Status: status, User: UserInfo{ID: "user_" + status, Email: status + "@example.com"},
+		}, "cookie-"+status, "")
+		if err != nil {
+			t.Fatalf("import %s: %v", status, err)
+		}
+		views = append(views, view)
+	}
+	for index, status := range []string{"active", "banned", "suspended", "error"} {
+		_, _ = env.store.UpdateAccount(views[index].ID, func(account *Account) error {
+			account.Status = status
+			if status == "error" {
+				account.LastError = "boom"
+			}
+			return nil
+		})
+	}
+	recorder := httptest.NewRecorder()
+	env.handler.HandleBannedAccountsDelete(recorder, httptest.NewRequest(http.MethodDelete, "/api/accounts/banned", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("delete banned status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if got := env.store.Accounts(); len(got) != 2 {
+		t.Fatalf("remaining accounts = %d, want 2", len(got))
+	}
+	for _, account := range env.store.Accounts() {
+		if account.Status == "banned" || account.Status == "suspended" {
+			t.Fatalf("banned account was not deleted: %+v", account)
 		}
 	}
 }
@@ -579,7 +681,7 @@ func TestProxyModelsAndSettingsHandlers(t *testing.T) {
 		} `json:"data"`
 	}
 	_ = json.Unmarshal(modelsRecorder.Body.Bytes(), &modelsResponse)
-	if len(modelsResponse.Data) != 2 {
+	if len(modelsResponse.Data) != 1 || modelsResponse.Data[0].ID != testAdsModel {
 		t.Fatalf("unexpected /v1/models data: %+v", modelsResponse.Data)
 	}
 
@@ -591,6 +693,12 @@ func TestProxyModelsAndSettingsHandlers(t *testing.T) {
 	_ = json.Unmarshal(catalogRecorder.Body.Bytes(), &catalog)
 	if len(catalog.Data) != 2 || catalog.Data[0].ContextWindow == 0 || len(catalog.Data[0].Efforts) == 0 {
 		t.Fatalf("unexpected catalog: %+v", catalog.Data)
+	}
+	if !catalog.Data[0].Free || !catalog.Data[0].Enabled || catalog.Data[0].Upstream != testAdsModel {
+		t.Fatalf("free model should be enabled and listed first: %+v", catalog.Data)
+	}
+	if catalog.Data[1].Free || catalog.Data[1].Enabled {
+		t.Fatalf("paid model should be disabled by default: %+v", catalog.Data)
 	}
 
 	settingsRecorder := httptest.NewRecorder()

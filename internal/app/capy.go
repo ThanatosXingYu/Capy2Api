@@ -19,10 +19,10 @@ import (
 )
 
 const (
-	capyWebOrigin        = "https://capy.ai"
-	capyWebReferer       = "https://capy.ai/"
-	capyClerkAPIVersion  = "2026-11-18"
-	capyClerkJSVersion   = "6.50.6"
+	capyWebOrigin         = "https://capy.ai"
+	capyWebReferer        = "https://capy.ai/"
+	capyClerkAPIVersion   = "2026-11-18"
+	capyClerkJSVersion    = "6.50.6"
 	capyTokenSafetyMargin = 10 * time.Second
 )
 
@@ -100,11 +100,11 @@ func NewCapyClient(config *ConfigManager, store *Store) *CapyClient {
 }
 
 type capyProfile struct {
-	ID        string `json:"id"`
-	Email     string `json:"email"`
-	FirstName string `json:"firstName"`
-	LastName  string `json:"lastName"`
-	ImageURL  string `json:"imageUrl"`
+	ID          string `json:"id"`
+	Email       string `json:"email"`
+	FirstName   string `json:"firstName"`
+	LastName    string `json:"lastName"`
+	ImageURL    string `json:"imageUrl"`
 	Preferences struct {
 		PreferredOrgID string `json:"preferredOrgId"`
 		TimeZone       string `json:"timeZone"`
@@ -131,11 +131,11 @@ type capyDeviceWire struct {
 }
 
 type capyBillingWire struct {
-	Customer           bool   `json:"customer"`
-	PaidAllowed        bool   `json:"paidAllowed"`
-	PaymentMethod      bool   `json:"paymentMethod"`
+	Customer           bool    `json:"customer"`
+	PaidAllowed        bool    `json:"paidAllowed"`
+	PaymentMethod      bool    `json:"paymentMethod"`
 	PendingInvoiceURL  *string `json:"pendingInvoiceUrl"`
-	DefaultMachineSize string `json:"defaultMachineSize"`
+	DefaultMachineSize string  `json:"defaultMachineSize"`
 	Plans              []struct {
 		PlanID           string     `json:"planId"`
 		Name             string     `json:"name"`
@@ -692,7 +692,7 @@ func (c *CapyClient) Sync(ctx context.Context, accountID string) (AccountView, e
 	profile, err := c.Profile(ctx, accountID)
 	if err != nil {
 		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = "error"
+			stored.Status = accountStatusForError(err)
 			stored.LastError = err.Error()
 			return nil
 		})
@@ -702,7 +702,7 @@ func (c *CapyClient) Sync(ctx context.Context, accountID string) (AccountView, e
 	if orgID == "" {
 		err := errors.New("Capy account has no preferred organization")
 		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = "error"
+			stored.Status = accountStatusForError(err)
 			stored.LastError = err.Error()
 			return nil
 		})
@@ -711,7 +711,7 @@ func (c *CapyClient) Sync(ctx context.Context, accountID string) (AccountView, e
 	models, err := c.Models(ctx, accountID, orgID)
 	if err != nil {
 		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = "error"
+			stored.Status = accountStatusForError(err)
 			stored.LastError = err.Error()
 			return nil
 		})
