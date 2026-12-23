@@ -223,14 +223,7 @@ func newOutboundHTTPClient(config *ConfigManager, timeout time.Duration) *http.C
 	transport.TLSHandshakeTimeout = 30 * time.Second
 	transport.ResponseHeaderTimeout = timeout
 	transport.Proxy = func(request *http.Request) (*url.URL, error) {
-		if proxyURL := strings.TrimSpace(config.Snapshot().ProxyURL); proxyURL != "" {
-			parsed, err := url.Parse(proxyURL)
-			if err != nil {
-				return nil, err
-			}
-			return parsed, nil
-		}
-		return http.ProxyFromEnvironment(request)
+		return proxyURLForRequest(request, config.Snapshot().ProxyURL)
 	}
 	return &http.Client{Transport: transport, Timeout: timeout}
 }

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -329,11 +330,23 @@ func TestStoreEncryptsCapyCredentialsAndHashesAPIKeys(t *testing.T) {
 	if password, err := env.store.AccountLoginPassword(view.ID); err != nil || password != "login-secret" {
 		t.Fatalf("AccountLoginPassword = %q, %v", password, err)
 	}
+	if err := env.store.SetAccountProxy(view.ID, "http://127.0.0.1:8888"); err != nil {
+		t.Fatalf("SetAccountProxy: %v", err)
+	}
+	if proxy, err := env.store.AccountProxy(view.ID); err != nil || proxy != "http://127.0.0.1:8888" {
+		t.Fatalf("AccountProxy = %q, %v", proxy, err)
+	}
+	if override := proxyFromContext(withProxyOverride(context.Background(), "http://127.0.0.1:9999")); override != "http://127.0.0.1:9999" {
+		t.Fatalf("proxy override = %q", override)
+	}
+	if _, err := normalizeProxyURL("ftp://127.0.0.1:21"); err == nil {
+		t.Fatal("invalid proxy scheme was accepted")
+	}
 	data, err := os.ReadFile(env.config.Snapshot().DataPath)
 	if err != nil {
 		t.Fatalf("read database: %v", err)
 	}
-	for _, forbidden := range []string{"secret-client-cookie", "secret-session-id", secret, "login-secret"} {
+	for _, forbidden := range []string{"secret-client-cookie", "secret-session-id", secret, "login-secret", "127.0.0.1:8888"} {
 		if bytes.Contains(data, []byte(forbidden)) {
 			t.Fatalf("database contains plaintext secret %q", forbidden)
 		}

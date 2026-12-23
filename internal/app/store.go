@@ -33,6 +33,7 @@ type CapyCredentials struct {
 	ClientCookie  string    `json:"client_cookie"`
 	SessionID     string    `json:"session_id,omitempty"`
 	LoginPassword string    `json:"login_password,omitempty"`
+	ProxyURL      string    `json:"proxy_url,omitempty"`
 	CreatedAt     time.Time `json:"created_at"`
 }
 
@@ -671,6 +672,50 @@ func (s *Store) AccountLoginPassword(accountID string) (string, error) {
 	}
 	if strings.TrimSpace(encrypted) == "" {
 		return "", errors.New("account login password is not saved")
+	}
+	return s.decrypt(encrypted)
+}
+
+func (s *Store) SetAccountProxy(accountID, proxy string) error {
+	accountID = strings.TrimSpace(accountID)
+	proxy = strings.TrimSpace(proxy)
+	if accountID == "" {
+		return errors.New("account id is required")
+	}
+	encrypted, err := s.encrypt(proxy)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for index := range s.state.Accounts {
+		if s.state.Accounts[index].ID != accountID {
+			continue
+		}
+		s.state.Accounts[index].Credentials.ProxyURL = encrypted
+		s.state.Accounts[index].UpdatedAt = time.Now().UTC()
+		return s.saveLocked()
+	}
+	return os.ErrNotExist
+}
+
+func (s *Store) AccountProxy(accountID string) (string, error) {
+	s.mu.RLock()
+	encrypted := ""
+	found := false
+	for _, account := range s.state.Accounts {
+		if account.ID == strings.TrimSpace(accountID) {
+			encrypted = account.Credentials.ProxyURL
+			found = true
+			break
+		}
+	}
+	s.mu.RUnlock()
+	if !found {
+		return "", os.ErrNotExist
+	}
+	if strings.TrimSpace(encrypted) == "" {
+		return "", nil
 	}
 	return s.decrypt(encrypted)
 }

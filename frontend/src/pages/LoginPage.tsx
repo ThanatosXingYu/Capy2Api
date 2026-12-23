@@ -103,7 +103,7 @@ export default function LoginPage() {
         <div className="w-full max-w-sm">
           <div className="mb-10 flex items-center gap-3 lg:hidden"><div className="flex h-10 w-10 items-center justify-center rounded-lg bg-zinc-950 text-white"><Sparkles size={23} /></div><div><p className="font-semibold text-zinc-950">Capy2Api</p><p className="text-xs text-zinc-500">OpenAI Gateway</p></div></div>
           <div className="mb-8"><div className="mb-5 flex h-11 w-11 items-center justify-center rounded-lg bg-blue-50 text-blue-600"><LockKeyhole size={21} /></div><h2 className="text-2xl font-semibold text-zinc-950">{isSetup ? '首次设置管理密码' : '登录管理控制台'}</h2><p className="mt-2 text-sm text-zinc-500">{isSetup ? '系统默认没有管理密码，请先设置密码后再进入控制台' : '请输入管理密码进入控制台'}</p></div>
-          <form className="space-y-5" onSubmit={handleSubmit}>
+          <form className="flex flex-col gap-5" onSubmit={handleSubmit}>
             <Input
               autoFocus isRequired errorMessage={isSetup ? undefined : error} isInvalid={!isSetup && Boolean(error)} label="管理密码" labelPlacement="outside"
               placeholder={isSetup ? '至少 6 位' : '输入密码'} radius="sm" type={showPassword ? 'text' : 'password'} value={password}

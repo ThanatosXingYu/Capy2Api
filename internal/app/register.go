@@ -18,8 +18,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
@@ -98,6 +100,11 @@ func (s *RegistrationService) importClientCookie(ctx context.Context, email, pas
 	}
 	if err := s.store.SetAccountLoginPassword(view.ID, password); err != nil {
 		return view, fmt.Errorf("保存登录密码失败: %w", err)
+	}
+	if proxy := proxyFromContext(ctx); proxy != "" {
+		if err := s.store.SetAccountProxy(view.ID, proxy); err != nil {
+			return view, fmt.Errorf("保存代理配置失败: %w", err)
+		}
 	}
 	synced, syncErr := s.capy.Sync(ctx, view.ID)
 	if syncErr != nil {
@@ -273,41 +280,21 @@ func fillInput(ctx context.Context, selector, value string) error {
 		const el = document.querySelector(%s);
 		if (!el) return false;
 		el.focus();
-		el.value = '';
-		return true;
-	})()`, selectorJSON)
-	var focused bool
+		const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+		setter.call(el, %s);
+		el.dispatchEvent(new Event('input', { bubbles: true }));
+		el.dispatchEvent(new Event('change', { bubbles: true }));
+		return el.value === %s;
+	})()`, selectorJSON, string(valueJSON), string(valueJSON))
+	var filled bool
 	if err := chromedp.Run(ctx,
 		chromedp.WaitVisible(selector, chromedp.ByQuery),
-		chromedp.Evaluate(expression, &focused),
+		chromedp.Evaluate(expression, &filled),
 	); err != nil {
 		return err
 	}
-	if !focused {
-		return fmt.Errorf("未找到输入框 %s", selector)
-	}
-	if err := chromedp.Run(ctx, chromedp.SendKeys(selector, value, chromedp.ByQuery)); err != nil {
-		return err
-	}
-	var actual string
-	if err := chromedp.Run(ctx, chromedp.Evaluate(fmt.Sprintf(`(document.querySelector(%s) || {}).value || ''`, selectorJSON), &actual)); err != nil {
-		return err
-	}
-	if actual != value {
-		if err := chromedp.Run(ctx, chromedp.Evaluate(fmt.Sprintf(`(() => {
-			const el = document.querySelector(%s);
-			if (!el) return false;
-			const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-			setter.call(el, %s);
-			el.dispatchEvent(new Event('input', { bubbles: true }));
-			el.dispatchEvent(new Event('change', { bubbles: true }));
-			return el.value === %s;
-		})()`, selectorJSON, string(valueJSON), string(valueJSON)), &focused)); err != nil {
-			return err
-		}
-		if !focused {
-			return fmt.Errorf("无法填写输入框 %s", selector)
-		}
+	if !filled {
+		return fmt.Errorf("无法填写输入框 %s", selector)
 	}
 	return nil
 }
@@ -331,22 +318,40 @@ func clickButtonByText(ctx context.Context, text string, exact bool) error {
 			const t = (b.innerText || '').trim();
 			return %s;
 		});
-		if (!button) return { x: 0, y: 0, w: 0, h: 0 };
+		if (!button) return 'missing';
 		button.scrollIntoView({ block: 'center', inline: 'center' });
-		const r = button.getBoundingClientRect();
-		return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+		if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'disabled';
+		button.click();
+		return 'clicked';
 	})()`, condition)
-	var target clickTarget
-	if err := chromedp.Run(ctx, chromedp.Evaluate(expression, &target)); err != nil {
-		return err
+	deadline := time.Now().Add(5 * time.Second)
+	last := "missing"
+	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var state string
+		if err := chromedp.Run(ctx, chromedp.Evaluate(expression, &state)); err != nil {
+			return err
+		}
+		last = state
+		if state == "clicked" {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-	if target.W <= 0 || target.H <= 0 {
-		return fmt.Errorf("未找到包含“%s”的按钮", text)
+	if last == "disabled" {
+		return fmt.Errorf("包含“%s”的按钮不可用", text)
 	}
-	if err := chromedp.Run(ctx, chromedp.MouseClickXY(target.X, target.Y)); err != nil {
-		return err
-	}
-	return nil
+	return fmt.Errorf("未找到包含“%s”的按钮", text)
+}
+
+func clickAt(ctx context.Context, x, y float64) error {
+	return chromedp.Run(ctx,
+		input.DispatchMouseEvent(input.MouseMoved, x, y).WithButton(input.None).WithButtons(0),
+		input.DispatchMouseEvent(input.MousePressed, x, y).WithButton(input.Left).WithButtons(1).WithClickCount(1),
+		input.DispatchMouseEvent(input.MouseReleased, x, y).WithButton(input.Left).WithButtons(0).WithClickCount(1),
+	)
 }
 
 func getCaptchaBox(ctx context.Context) (captchaBox, error) {
@@ -652,18 +657,20 @@ func resolveBrowserRemoteURL(raw string) (string, error) {
 	return parsed.String(), nil
 }
 
-func newBrowserContext(parent context.Context, snapshot ConfigSnapshot) (context.Context, func(), error) {
+func newBrowserContext(parent context.Context, snapshot ConfigSnapshot, proxyOverride string) (context.Context, func(), error) {
 	var allocCtx context.Context
 	var allocCancel context.CancelFunc
 	var userDataDir string
 	cleanup := func() {}
-	remoteMode := false
+	proxy := strings.TrimSpace(proxyOverride)
+	if proxy == "" {
+		proxy = strings.TrimSpace(snapshot.ProxyURL)
+	}
 	if remote := strings.TrimSpace(snapshot.BrowserRemoteURL); remote != "" {
 		resolved, err := resolveBrowserRemoteURL(remote)
 		if err != nil {
 			return nil, nil, err
 		}
-		remoteMode = true
 		allocCtx, allocCancel = chromedp.NewRemoteAllocator(parent, resolved)
 	} else {
 		browserPath := strings.TrimSpace(snapshot.BrowserPath)
@@ -691,20 +698,20 @@ func newBrowserContext(parent context.Context, snapshot ConfigSnapshot) (context
 			chromedp.Flag("disable-blink-features", "AutomationControlled"),
 			chromedp.UserDataDir(userDataDir),
 		)
-		if proxy := strings.TrimSpace(snapshot.ProxyURL); proxy != "" {
+		if proxy != "" {
 			options = append(options, chromedp.Flag("proxy-server", proxy))
 		} else {
 			options = append(options, chromedp.Flag("no-proxy-server", true))
 		}
 		allocCtx, allocCancel = chromedp.NewExecAllocator(parent, options...)
 	}
-	var browserCtx context.Context
-	var browserCancel context.CancelFunc
-	if remoteMode {
-		browserCtx, browserCancel = chromedp.NewContext(allocCtx)
-	} else {
-		browserCtx, browserCancel = chromedp.NewContext(allocCtx, chromedp.WithNewBrowserContext())
+	contextOptions := []chromedp.ContextOption{chromedp.WithNewBrowserContext()}
+	if proxy != "" {
+		contextOptions = []chromedp.ContextOption{chromedp.WithNewBrowserContext(func(params *target.CreateBrowserContextParams) *target.CreateBrowserContextParams {
+			return params.WithProxyServer(proxy)
+		})}
 	}
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx, contextOptions...)
 	cleanup = func() {
 		browserCancel()
 		allocCancel()
@@ -729,7 +736,7 @@ func (s *RegistrationService) registerWithBrowser(ctx context.Context, email, pa
 		since = latestTime.Add(time.Second)
 	}
 	snapshot := s.config.Snapshot()
-	browserCtx, cleanup, err := newBrowserContext(ctx, snapshot)
+	browserCtx, cleanup, err := newBrowserContext(ctx, snapshot, proxyFromContext(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -764,10 +771,17 @@ func (s *RegistrationService) registerWithBrowser(ctx context.Context, email, pa
 		return "", err
 	}
 	if !solved {
-		for _, offset := range []float64{24, 18, 32, 40} {
+		if ok, err := waitForCheckEmail(browserCtx, 15*time.Second); err != nil {
+			return "", err
+		} else if ok {
+			solved = true
+		}
+	}
+	if !solved {
+		for _, offset := range []float64{32, 24, 18, 40} {
 			x := box.X + offset
 			y := box.Y + box.H/2
-			if err := chromedp.Run(browserCtx, chromedp.MouseClickXY(x, y)); err != nil {
+			if err := clickAt(browserCtx, x, y); err != nil {
 				return "", fmt.Errorf("点击 Cloudflare 验证失败: %w", err)
 			}
 			ok, err := waitForCheckEmail(browserCtx, 12*time.Second)

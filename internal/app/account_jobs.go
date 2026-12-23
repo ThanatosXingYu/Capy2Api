@@ -25,6 +25,7 @@ type AccountJobItem struct {
 	Password  string    `json:"password,omitempty"`
 	Name      string    `json:"name,omitempty"`
 	Note      string    `json:"note,omitempty"`
+	Proxy     string    `json:"proxy,omitempty"`
 	Status    string    `json:"status"`
 	Error     string    `json:"error,omitempty"`
 	AccountID string    `json:"account_id,omitempty"`
@@ -195,8 +196,12 @@ func (m *AccountJobManager) StartRegister(items []AccountJobItem, note string) (
 		if itemNote == "" {
 			itemNote = note
 		}
+		proxy, err := normalizeProxyURL(item.Proxy)
+		if err != nil {
+			return AccountJob{}, fmt.Errorf("代理地址无效: %w", err)
+		}
 		cleaned = append(cleaned, AccountJobItem{
-			Email: email, Password: password, Name: strings.TrimSpace(item.Name), Note: itemNote, Status: "pending",
+			Email: email, Password: password, Name: strings.TrimSpace(item.Name), Note: itemNote, Proxy: proxy, Status: "pending",
 		})
 	}
 	if len(cleaned) == 0 {
@@ -206,6 +211,7 @@ func (m *AccountJobManager) StartRegister(items []AccountJobItem, note string) (
 		return AccountJob{}, fmt.Errorf("单次最多处理 %d 个账号", maxAccountJobItems)
 	}
 	run := func(ctx context.Context, item AccountJobItem) (AccountView, error) {
+		ctx = withProxyOverride(ctx, item.Proxy)
 		return m.service.RegisterAccount(ctx, item.Email, item.Password, item.Name, item.Note)
 	}
 	return m.startJob("register", cleaned, run)
@@ -225,8 +231,12 @@ func (m *AccountJobManager) StartImport(items []AccountJobItem) (AccountJob, err
 			continue
 		}
 		seen[lower] = struct{}{}
+		proxy, err := normalizeProxyURL(item.Proxy)
+		if err != nil {
+			return AccountJob{}, fmt.Errorf("代理地址无效: %w", err)
+		}
 		cleaned = append(cleaned, AccountJobItem{
-			Email: email, Password: password, Name: strings.TrimSpace(item.Name), Note: strings.TrimSpace(item.Note), Status: "pending",
+			Email: email, Password: password, Name: strings.TrimSpace(item.Name), Note: strings.TrimSpace(item.Note), Proxy: proxy, Status: "pending",
 		})
 	}
 	if len(cleaned) == 0 {
@@ -236,6 +246,7 @@ func (m *AccountJobManager) StartImport(items []AccountJobItem) (AccountJob, err
 		return AccountJob{}, fmt.Errorf("单次最多处理 %d 个账号", maxAccountJobItems)
 	}
 	run := func(ctx context.Context, item AccountJobItem) (AccountView, error) {
+		ctx = withProxyOverride(ctx, item.Proxy)
 		return m.service.ImportWithPassword(ctx, item.Email, item.Password, item.Name, item.Note)
 	}
 	return m.startJob("import_credentials", cleaned, run)

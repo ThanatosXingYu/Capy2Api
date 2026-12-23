@@ -222,6 +222,7 @@ export interface AccountJobItem {
   password?: string;
   name?: string;
   note?: string;
+  proxy?: string;
   status: 'pending' | 'running' | 'completed' | 'failed';
   error?: string;
   account_id?: string;

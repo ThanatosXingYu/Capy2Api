@@ -77,14 +77,7 @@ func NewCapyClient(config *ConfigManager, store *Store) *CapyClient {
 	transport.TLSHandshakeTimeout = 30 * time.Second
 	transport.ResponseHeaderTimeout = 60 * time.Second
 	transport.Proxy = func(request *http.Request) (*url.URL, error) {
-		if proxyURL := strings.TrimSpace(config.Snapshot().ProxyURL); proxyURL != "" {
-			parsed, err := url.Parse(proxyURL)
-			if err != nil {
-				return nil, err
-			}
-			return parsed, nil
-		}
-		return http.ProxyFromEnvironment(request)
+		return proxyURLForRequest(request, config.Snapshot().ProxyURL)
 	}
 	return &CapyClient{
 		config: config,
@@ -266,7 +259,15 @@ type clerkClientInfo struct {
 	RotatedCookie string
 }
 
+func (c *CapyClient) accountContext(ctx context.Context, accountID string) context.Context {
+	if proxy, err := c.store.AccountProxy(accountID); err == nil && proxy != "" {
+		return withProxyOverride(ctx, proxy)
+	}
+	return ctx
+}
+
 func (c *CapyClient) Token(ctx context.Context, accountID string) (string, error) {
+	ctx = c.accountContext(ctx, accountID)
 	c.mu.Lock()
 	cached, ok := c.tokens[accountID]
 	c.mu.Unlock()
@@ -511,6 +512,7 @@ func (c *CapyClient) ValidateLogin(ctx context.Context, clientCookie, sessionID 
 }
 
 func (c *CapyClient) doAppJSON(ctx context.Context, accountID, method, path string, body any, result any) (int, []byte, error) {
+	ctx = c.accountContext(ctx, accountID)
 	var encoded []byte
 	if body != nil {
 		var err error

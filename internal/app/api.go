@@ -117,6 +117,7 @@ func (a *API) HandleAccountCredentialExport(w http.ResponseWriter, r *http.Reque
 		account.Credentials.ClientCookie = clientCookie
 		account.Credentials.SessionID = sessionID
 		account.Credentials.LoginPassword = ""
+		account.Credentials.ProxyURL = ""
 		bundle.Accounts = append(bundle.Accounts, accountCredentialBundleItem{
 			Name: account.Name, Note: account.Note, Enabled: account.Enabled, User: account.User, Credentials: account.Credentials,
 		})
@@ -262,6 +263,7 @@ func (a *API) HandleAccountRegister(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Name     string `json:"name"`
 		Note     string `json:"note"`
+		Proxy    string `json:"proxy"`
 	}
 	if !decodeJSONBody(w, r, &request, 16<<10) {
 		return
@@ -271,7 +273,7 @@ func (a *API) HandleAccountRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job, err := a.jobs.StartRegister([]AccountJobItem{{
-		Email: request.Email, Password: request.Password, Name: request.Name, Note: request.Note,
+		Email: request.Email, Password: request.Password, Name: request.Name, Note: request.Note, Proxy: request.Proxy,
 	}}, request.Note)
 	if err != nil {
 		writeAccountJobError(w, err)
@@ -282,16 +284,22 @@ func (a *API) HandleAccountRegister(w http.ResponseWriter, r *http.Request) {
 
 func (a *API) HandleAccountRegisterBatch(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Emails []string `json:"emails"`
-		Note   string   `json:"note"`
+		Emails  []string `json:"emails"`
+		Proxies []string `json:"proxies"`
+		Proxy   string   `json:"proxy"`
+		Note    string   `json:"note"`
 	}
 	if !decodeJSONBody(w, r, &request, 128<<10) {
 		return
 	}
 	items := make([]AccountJobItem, 0, len(request.Emails))
-	for _, email := range request.Emails {
+	for index, email := range request.Emails {
 		if trimmed := strings.TrimSpace(email); trimmed != "" {
-			items = append(items, AccountJobItem{Email: trimmed, Note: request.Note})
+			proxy := strings.TrimSpace(request.Proxy)
+			if len(request.Proxies) > 0 {
+				proxy = strings.TrimSpace(request.Proxies[index%len(request.Proxies)])
+			}
+			items = append(items, AccountJobItem{Email: trimmed, Note: request.Note, Proxy: proxy})
 		}
 	}
 	if len(items) == 0 {
@@ -313,17 +321,27 @@ func (a *API) HandleAccountCredentialBatchImport(w http.ResponseWriter, r *http.
 			Password string `json:"password"`
 			Name     string `json:"name"`
 			Note     string `json:"note"`
+			Proxy    string `json:"proxy"`
 		} `json:"accounts"`
+		Proxies []string `json:"proxies"`
+		Proxy   string   `json:"proxy"`
 	}
 	if !decodeJSONBody(w, r, &request, 512<<10) {
 		return
 	}
 	items := make([]AccountJobItem, 0, len(request.Accounts))
-	for _, account := range request.Accounts {
+	for index, account := range request.Accounts {
 		if strings.TrimSpace(account.Email) == "" || strings.TrimSpace(account.Password) == "" {
 			continue
 		}
-		items = append(items, AccountJobItem{Email: account.Email, Password: account.Password, Name: account.Name, Note: account.Note})
+		proxy := strings.TrimSpace(account.Proxy)
+		if proxy == "" {
+			proxy = strings.TrimSpace(request.Proxy)
+		}
+		if proxy == "" && len(request.Proxies) > 0 {
+			proxy = strings.TrimSpace(request.Proxies[index%len(request.Proxies)])
+		}
+		items = append(items, AccountJobItem{Email: account.Email, Password: account.Password, Name: account.Name, Note: account.Note, Proxy: proxy})
 	}
 	if len(items) == 0 {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请至少提供一组有效的邮箱和密码"})

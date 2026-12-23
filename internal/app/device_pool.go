@@ -515,6 +515,9 @@ func (p *DevicePool) reconcile() {
 			"CAPY_CDP_PORT=9234",
 			"TZ=Asia/Shanghai",
 		}
+		if proxy, err := p.store.AccountProxy(account.ID); err == nil && strings.TrimSpace(proxy) != "" {
+			env = append(env, "CAPY_PROXY="+strings.TrimSpace(proxy))
+		}
 		containerID, err := p.docker.createContainer(ctx, deviceContainerName(account.ID), image, env, account.ID, volume)
 		if err != nil {
 			log.Printf("device pool create container for %s: %v", account.ID, err)

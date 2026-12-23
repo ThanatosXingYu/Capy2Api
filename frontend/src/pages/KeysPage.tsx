@@ -47,8 +47,7 @@ export default function KeysPage() {
       ]);
       setKeys(keyResponse.data || []);
       setModels((modelResponse.data || [])
-        .filter((model) => model.enabled)
-        .sort((left, right) => Number(modelIsFree(right)) - Number(modelIsFree(left)) || left.alias.localeCompare(right.alias)));
+        .sort((left, right) => Number(modelIsFree(right)) - Number(modelIsFree(left)) || Number(right.enabled) - Number(left.enabled) || left.alias.localeCompare(right.alias)));
       setError('');
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : '无法加载密钥');
@@ -237,10 +236,10 @@ export default function KeysPage() {
         </div>
       </div>
       <div className="max-h-52 space-y-2 overflow-y-auto rounded-md border border-zinc-200 p-3">
-        {models.map((model) => <Checkbox key={model.upstream} isSelected={allowedModels.includes(model.alias)} size="sm" onValueChange={(selected) => toggleModel(model.alias, selected)}><span className="flex items-center gap-2 font-mono text-xs">{model.alias}{modelIsFree(model) ? <Chip color="success" radius="sm" size="sm" variant="flat">免费</Chip> : null}</span></Checkbox>)}
-        {!models.length ? <p className="py-3 text-center text-sm text-zinc-400">暂无已启用模型；留空代表允许全部未来模型</p> : null}
+        {models.map((model) => <Checkbox key={model.upstream} isSelected={allowedModels.includes(model.alias)} size="sm" onValueChange={(selected) => toggleModel(model.alias, selected)}><span className="flex items-center gap-2 font-mono text-xs">{model.alias}{modelIsFree(model) ? <Chip color="success" radius="sm" size="sm" variant="flat">免费</Chip> : null}{!model.enabled ? <Chip color="default" radius="sm" size="sm" variant="flat">未启用</Chip> : null}</span></Checkbox>)}
+        {!models.length ? <p className="py-3 text-center text-sm text-zinc-400">暂无模型；留空代表允许全部未来模型</p> : null}
       </div>
-      <p className="mt-2 text-xs text-zinc-400">新建密钥默认选中当前启用的免费模型；未选择任何模型时允许访问全部已启用模型。</p>
+      <p className="mt-2 text-xs text-zinc-400">新建密钥默认选中免费模型；其他模型也会全部列出，未启用模型需先在模型管理启用。</p>
     </div>
   </>;
 

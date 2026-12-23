@@ -21,6 +21,8 @@ function accountIsBanned(account: Account) {
   return account.status === 'banned' || (account.status === 'error' && /suspended/i.test(account.last_error || ''));
 }
 
+type RefreshProgress = { label: string; detail?: string; current: number; total: number };
+
 function normalizeAccount(account: Account): Account {
   return {
     ...account,
@@ -116,6 +118,7 @@ function downloadJobJSON(job: AccountJob) {
       password: item.password || '',
       name: item.name || item.user?.name || '',
       note: item.note || '',
+      proxy: item.proxy || '',
       status: item.status,
       error: item.error || '',
       account_id: item.account_id || '',
@@ -129,7 +132,7 @@ function downloadJobJSON(job: AccountJob) {
 }
 
 function downloadJobCSV(job: AccountJob) {
-  const header = ['email', 'password', 'name', 'status', 'account_id', 'user_id', 'org_id', 'models', 'devices', 'error', 'note'];
+  const header = ['email', 'password', 'name', 'status', 'account_id', 'user_id', 'org_id', 'models', 'devices', 'error', 'note', 'proxy'];
   const lines = [header.join(',')];
   for (const item of job.items) {
     lines.push([
@@ -144,6 +147,7 @@ function downloadJobCSV(job: AccountJob) {
       item.devices || 0,
       item.error || '',
       item.note || '',
+      item.proxy || '',
     ].map(csvCell).join(','));
   }
   downloadTextFile(`capy2api-${job.type}-${job.id}.csv`, `\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8');
@@ -173,6 +177,7 @@ export default function AccountsPage() {
   const [jobsOpen, setJobsOpen] = useState(false);
   const [devicePool, setDevicePool] = useState<DevicePoolStatus | null>(null);
   const [poolBusy, setPoolBusy] = useState(false);
+  const [refreshProgress, setRefreshProgress] = useState<RefreshProgress | null>(null);
   const [credentialLines, setCredentialLines] = useState('');
   const [credentialNote, setCredentialNote] = useState('');
   const credentialFileInput = useRef<HTMLInputElement>(null);
@@ -278,8 +283,10 @@ export default function AccountsPage() {
 
   const reconcileDevicePool = async () => {
     setPoolBusy(true);
+    setRefreshProgress({ label: '正在刷新设备池', detail: '正在校准设备容器', current: 0, total: 1 });
     try {
       await apiFetch<DevicePoolStatus>('/api/device-pool/reconcile', jsonRequest('POST', {}));
+      setRefreshProgress({ label: '正在刷新设备池', detail: '正在同步容器状态', current: 1, total: 1 });
       await new Promise((resolve) => window.setTimeout(resolve, 1200));
       await Promise.all([loadPool(), load()]);
       showToast('success', '设备池已刷新', '正在按配置启动或切换设备容器');
@@ -287,6 +294,7 @@ export default function AccountsPage() {
       showToast('error', '刷新设备池失败', errorMessage(requestError, '请确认网关容器已挂载 Docker Socket'));
     } finally {
       setPoolBusy(false);
+      setRefreshProgress(null);
     }
   };
 
@@ -388,15 +396,19 @@ export default function AccountsPage() {
 
   const syncAccount = async (account: Account) => {
     setBusy(`sync:${account.id}`);
+    setRefreshProgress({ label: '正在刷新账号', detail: `正在刷新“${account.name}”`, current: 0, total: 1 });
     try {
       await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
+      setRefreshProgress({ label: '正在刷新账号', detail: `“${account.name}”已完成`, current: 1, total: 1 });
       await load();
       showToast('success', '刷新成功', `“${account.name}”状态、设备与模型已更新`);
     } catch (requestError) {
+      setRefreshProgress({ label: '正在刷新账号', detail: `“${account.name}”刷新失败`, current: 1, total: 1 });
       await load();
       showToast('error', '刷新失败', `“${account.name}”：${errorMessage(requestError, '未知错误')}`);
     } finally {
       setBusy('');
+      setRefreshProgress(null);
     }
   };
 
@@ -514,24 +526,33 @@ export default function AccountsPage() {
 
   const runBatchSync = async () => {
     if (accounts.length === 0) return;
+    const targets = [...accounts];
+    const failures: Array<{ account: Account; reason: unknown }> = [];
     setBusy('sync:all');
+    setRefreshProgress({ label: '正在一键刷新账号', detail: `准备刷新 ${targets.length} 个账号`, current: 0, total: targets.length });
     try {
-      const results = await Promise.allSettled(accounts.map((account) => apiFetch(
-        `/api/accounts/${account.id}/sync`,
-        jsonRequest('POST'),
-      )));
-      const failures = results.flatMap((result, index) => result.status === 'rejected' ? [{ account: accounts[index], reason: result.reason }] : []);
+      for (let index = 0; index < targets.length; index += 1) {
+        const account = targets[index];
+        setRefreshProgress({ label: '正在一键刷新账号', detail: `正在刷新“${account.name}”（${index + 1}/${targets.length}）`, current: index, total: targets.length });
+        try {
+          await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
+        } catch (reason) {
+          failures.push({ account, reason });
+        }
+        setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${index + 1}/${targets.length}${failures.length ? ` · 失败 ${failures.length}` : ''}`, current: index + 1, total: targets.length });
+      }
       await load();
       if (failures.length === 0) {
-        showToast('success', '一键刷新完成', `${accounts.length} 个账号已全部刷新成功`);
+        showToast('success', '一键刷新完成', `${targets.length} 个账号已全部刷新成功`);
         return;
       }
       const failedNames = failures.slice(0, 3).map(({ account }) => `“${account.name}”`).join('、');
       const remaining = failures.length > 3 ? `等 ${failures.length} 个账号` : '';
       const firstError = errorMessage(failures[0].reason, '未知错误');
-      showToast('error', '一键刷新部分失败', `${accounts.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
+      showToast('error', '一键刷新部分失败', `${targets.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
     } finally {
       setBusy('');
+      setRefreshProgress(null);
     }
   };
 
@@ -567,8 +588,10 @@ export default function AccountsPage() {
 
   const removeBannedAccounts = async () => {
     setBusy('delete:banned');
+    setRefreshProgress({ label: '正在删除被封账号', detail: `正在清理 ${bannedCount} 个账号及其设备容器`, current: 0, total: 1 });
     try {
       const result = await apiFetch<{ deleted: number }>('/api/accounts/banned', { method: 'DELETE' });
+      setRefreshProgress({ label: '正在删除被封账号', detail: `已删除 ${result.deleted} 个账号，正在刷新列表`, current: 1, total: 1 });
       deleteErrorsModal.onClose();
       await Promise.all([load(), loadPool()]);
       showToast('success', '被封账号已删除', `已删除 ${result.deleted} 个被封账号`);
@@ -576,6 +599,7 @@ export default function AccountsPage() {
       showToast('error', '删除被封账号失败', errorMessage(requestError, '请稍后重试'));
     } finally {
       setBusy('');
+      setRefreshProgress(null);
     }
   };
 
@@ -596,6 +620,21 @@ export default function AccountsPage() {
   return (
     <PageShell title="账号管理" description="Capy 网页版登录态、设备配对与模型同步" action={{ label: '导入登录态', icon: Plus, onPress: openLoginImport }}>
       {error ? <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700" role="alert"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</div> : null}
+      {refreshProgress ? (
+        <section aria-live="polite" className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3" role="status">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-sm font-medium text-blue-900">
+              <span className="h-4 w-4 animate-spin rounded-full border-2 border-blue-200 border-t-blue-600" />
+              <span>{refreshProgress.label}</span>
+              {refreshProgress.detail ? <span className="font-normal text-blue-700">· {refreshProgress.detail}</span> : null}
+            </div>
+            <span className="text-xs font-medium tabular-nums text-blue-700">{refreshProgress.current}/{refreshProgress.total}</span>
+          </div>
+          <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-blue-100">
+            <div className="h-full rounded-full bg-blue-600 transition-all duration-300" style={{ width: `${Math.round((refreshProgress.current / Math.max(1, refreshProgress.total)) * 100)}%` }} />
+          </div>
+        </section>
+      ) : null}
 
       <section className="flex flex-col gap-4 rounded-lg border border-amber-200 bg-amber-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-start gap-3"><FileWarning className="mt-0.5 shrink-0 text-amber-600" size={18} /><div><p className="text-sm font-medium text-amber-900">手动导入登录态</p><p className="mt-1 text-xs leading-5 text-amber-800">在浏览器登录 capy.ai 后，从开发者工具复制名为 <code className="rounded bg-amber-100 px-1 font-mono">__client</code> 的 Cookie 即可导入。执行任务前需用同一账号登录 Capy 客户端并配对本地设备；导出文件包含登录态，请像密码一样保管。</p></div></div>
@@ -786,7 +825,7 @@ export default function AccountsPage() {
                         <div className="flex min-w-56 justify-end gap-1">
                           <Tooltip content="查看详情"><Button isIconOnly aria-label="查看账号详情" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => openDetail(account)}><Eye size={16} /></Button></Tooltip>
                           <Tooltip content="编辑账号"><Button isIconOnly aria-label="编辑账号" isDisabled={batchBusy} isLoading={busy === `edit:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => openEdit(account)}><Pencil size={16} /></Button></Tooltip>
-                          <Tooltip content="刷新状态、设备与模型"><Button isIconOnly aria-label="刷新账号" isDisabled={batchBusy} isLoading={busy === `sync:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void syncAccount(account)}><RefreshCw size={16} /></Button></Tooltip>
+                          <Tooltip content="刷新状态、设备与模型"><Button isIconOnly aria-label="刷新账号" isDisabled={batchBusy || Boolean(busy)} isLoading={busy === `sync:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void syncAccount(account)}><RefreshCw size={16} /></Button></Tooltip>
                           <Tooltip content={banned ? '账号已被封禁' : account.enabled ? '暂停调度' : '恢复调度'}><Button isIconOnly aria-label={banned ? '账号已被封禁' : account.enabled ? '暂停账号' : '恢复账号'} isDisabled={batchBusy || banned} isLoading={busy === `toggle:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void toggleAccount(account)}>{account.enabled ? <Pause size={16} /> : <Play size={16} />}</Button></Tooltip>
                           <Tooltip content="导出此账号凭据"><Button isIconOnly aria-label="导出此账号凭据" isDisabled={Boolean(busy)} isLoading={busy === `export:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void exportCredentials(account)}><Download size={16} /></Button></Tooltip>
                           <Tooltip color="danger" content="删除账号"><Button isIconOnly aria-label="删除账号" color="danger" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => { setDeleting(account); deleteModal.onOpen(); }}><Trash2 size={16} /></Button></Tooltip>

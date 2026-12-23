@@ -151,6 +151,9 @@ func TestDevicePoolReconcileStartsPoolAndSwitchesBannedAccount(t *testing.T) {
 		t.Fatalf("config update: %v", err)
 	}
 	first := importPoolAccount(t, env, "first@example.com", "pass-first", "active")
+	if err := env.store.SetAccountProxy(first.ID, "http://127.0.0.1:8888"); err != nil {
+		t.Fatalf("set proxy: %v", err)
+	}
 	second := importPoolAccount(t, env, "second@example.com", "pass-second", "active")
 	third := importPoolAccount(t, env, "third@example.com", "pass-third", "active")
 	importPoolAccount(t, env, "nopassword@example.com", "", "active")
@@ -185,6 +188,9 @@ func TestDevicePoolReconcileStartsPoolAndSwitchesBannedAccount(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(managed[first.ID].env, "\n"), "CAPY_CDP_PORT=9234") {
 		t.Fatalf("container env missing cdp port: %+v", managed[first.ID].env)
+	}
+	if !strings.Contains(strings.Join(managed[first.ID].env, "\n"), "CAPY_PROXY=http://127.0.0.1:8888") {
+		t.Fatalf("container env missing account proxy: %+v", managed[first.ID].env)
 	}
 	if !docker.volumes[deviceVolumeName(first.ID)] || !docker.volumes[deviceVolumeName(second.ID)] {
 		t.Fatalf("volumes were not created: %+v", docker.volumes)
