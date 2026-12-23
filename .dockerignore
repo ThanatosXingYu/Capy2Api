@@ -1,0 +1,14 @@
+.git
+.gitignore
+.idea
+.vscode
+.tmp-integration
+.cache
+config.json
+data
+frontend/node_modules
+*.log
+capy2api
+capy2api.exe
+
+temp

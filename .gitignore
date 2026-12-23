@@ -1,0 +1,21 @@
+# Runtime state and local secrets
+config.json
+data/
+
+# Local builds and integration artifacts
+.tmp-integration/
+.cache/
+/dist/
+capy2api
+capy2api.exe
+
+# Frontend dependencies and editor files
+frontend/node_modules/
+.idea/
+.vscode/
+
+# Logs
+*.log
+
+# Local scratch and reverse-engineering artifacts
+temp/

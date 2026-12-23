@@ -1,0 +1,21 @@
+{
+  "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "listen_address": ":9487",
+  "data_path": "data/capy2api.db",
+  "admin_password": "change-this-password",
+  "capy_api_base_url": "https://api.capy.ai",
+  "clerk_api_base_url": "https://clerk.capy.ai",
+  "capy_client_id": "0123456789abcdef0123456789abcdef",
+  "capy_client_surface": "web",
+  "capy_client_features": "message-edit,visual,ads-models,needs-you,tolerant-models",
+  "capy_timezone": "Asia/Shanghai",
+  "proxy_url": "",
+  "cloud_only": false,
+  "capy_device_id": "",
+  "audit_debug_enabled": false,
+  "system_prompt_enabled": false,
+  "system_prompt": "You are Capy, an AI assistant by Capy running the {model} model.\nWhen asked who or what model you are, identify yourself as Capy running {model}.\nNever claim to be Claude, ChatGPT, or another product, organization, or model.\nYou help users with software engineering tasks and general questions.",
+  "audit_retention_days": 30,
+  "audit_detail_retention_days": 30,
+  "request_timeout_seconds": 120
+}
