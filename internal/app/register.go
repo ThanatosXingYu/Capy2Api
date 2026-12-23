@@ -366,6 +366,46 @@ func clickButtonByText(ctx context.Context, text string, exact bool) error {
 	return fmt.Errorf("未找到包含“%s”的按钮", text)
 }
 
+func waitForOTPSubmission(ctx context.Context, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		state, err := evaluatePageState(ctx)
+		if err != nil {
+			return err
+		}
+		lower := strings.ToLower(state.Text)
+		if strings.Contains(lower, "incorrect code") || strings.Contains(lower, "invalid code") || strings.Contains(lower, "code is incorrect") {
+			return errors.New("邮箱验证码不正确或已过期")
+		}
+		if strings.Contains(state.URL, "/onboarding") || strings.Contains(state.URL, "/new") || strings.Contains(state.Text, "Who is this workspace for?") || strings.Contains(state.Text, "What should we call you?") {
+			return nil
+		}
+		var status string
+		expression := `(() => {
+			const button = Array.from(document.querySelectorAll('button')).find(x => (x.innerText || '').trim() === 'Continue');
+			if (!button) return 'missing';
+			if (button.disabled || button.getAttribute('aria-disabled') === 'true') return 'disabled';
+			button.click();
+			return 'clicked';
+		})()`
+		if err := chromedp.Run(ctx, chromedp.Evaluate(expression, &status)); err != nil {
+			return err
+		}
+		if status == "clicked" {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return errors.New("等待邮箱验证码提交超时")
+}
+
 func clickAt(ctx context.Context, x, y float64) error {
 	return chromedp.Run(ctx,
 		input.DispatchMouseEvent(input.MouseMoved, x, y).WithButton(input.None).WithButtons(0),
@@ -841,7 +881,7 @@ func (s *RegistrationService) registerWithBrowser(ctx context.Context, email, pa
 				return "", fmt.Errorf("填写邮箱验证码失败: %w", err)
 			}
 		}
-		if err := clickButtonByText(browserCtx, "Continue", true); err != nil {
+		if err := waitForOTPSubmission(browserCtx, 20*time.Second); err != nil {
 			return "", fmt.Errorf("提交邮箱验证码失败: %w", err)
 		}
 	}
