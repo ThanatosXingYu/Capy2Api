@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -21,6 +22,10 @@ type settingsResponse struct {
 	ProxyURL                 string    `json:"proxy_url"`
 	CloudOnly                bool      `json:"cloud_only"`
 	CapyDeviceID             string    `json:"capy_device_id"`
+	MailAPIBaseURL           string    `json:"mail_api_base_url"`
+	MailAPIKeyConfigured     bool      `json:"mail_api_key_configured"`
+	BrowserPath              string    `json:"browser_path"`
+	BrowserRemoteURL         string    `json:"browser_remote_url"`
 	AuditDebugEnabled        bool      `json:"audit_debug_enabled"`
 	SystemPromptEnabled      bool      `json:"system_prompt_enabled"`
 	SystemPrompt             string    `json:"system_prompt"`
@@ -42,6 +47,10 @@ type updateSettingsRequest struct {
 	ProxyURL                 *string `json:"proxy_url"`
 	CloudOnly                *bool   `json:"cloud_only"`
 	CapyDeviceID             *string `json:"capy_device_id"`
+	MailAPIBaseURL           *string `json:"mail_api_base_url"`
+	MailAPIKey               *string `json:"mail_api_key"`
+	BrowserPath              *string `json:"browser_path"`
+	BrowserRemoteURL         *string `json:"browser_remote_url"`
 	AdminPassword            *string `json:"admin_password"`
 	AuditDebugEnabled        *bool   `json:"audit_debug_enabled"`
 	SystemPromptEnabled      *bool   `json:"system_prompt_enabled"`
@@ -105,6 +114,18 @@ func handleUpdateSettings(config *ConfigManager) http.HandlerFunc {
 		if request.CapyDeviceID != nil {
 			updated.CapyDeviceID = *request.CapyDeviceID
 		}
+		if request.MailAPIBaseURL != nil {
+			updated.MailAPIBaseURL = *request.MailAPIBaseURL
+		}
+		if request.MailAPIKey != nil && strings.TrimSpace(*request.MailAPIKey) != "" {
+			updated.MailAPIKey = *request.MailAPIKey
+		}
+		if request.BrowserPath != nil {
+			updated.BrowserPath = *request.BrowserPath
+		}
+		if request.BrowserRemoteURL != nil {
+			updated.BrowserRemoteURL = *request.BrowserRemoteURL
+		}
 		if request.AdminPassword != nil {
 			updated.AdminPassword = *request.AdminPassword
 		}
@@ -154,6 +175,8 @@ func writeSettingsResponse(w http.ResponseWriter, status int, snapshot ConfigSna
 		CapyClientID: snapshot.CapyClientID, CapyClientSurface: snapshot.CapyClientSurface,
 		CapyClientFeatures: snapshot.CapyClientFeatures, CapyTimezone: snapshot.CapyTimezone,
 		ProxyURL: snapshot.ProxyURL, CloudOnly: snapshot.CloudOnly, CapyDeviceID: snapshot.CapyDeviceID,
+		MailAPIBaseURL: snapshot.MailAPIBaseURL, MailAPIKeyConfigured: mailAPIKeyConfigured(snapshot),
+		BrowserPath: snapshot.BrowserPath, BrowserRemoteURL: snapshot.BrowserRemoteURL,
 		AuditDebugEnabled: snapshot.AuditDebugEnabled,
 		SystemPromptEnabled: snapshot.SystemPromptEnabled, SystemPrompt: snapshot.SystemPrompt,
 		DefaultSystemPrompt: defaultSystemPrompt,

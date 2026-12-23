@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -13,17 +14,28 @@ import (
 )
 
 type API struct {
-	store      *Store
-	capy       *CapyClient
-	models     *ModelRouter
-	proxy      *Proxy
-	keyLimiter *apiKeyLimiter
+	store        *Store
+	capy         *CapyClient
+	models       *ModelRouter
+	proxy        *Proxy
+	keyLimiter   *apiKeyLimiter
+	config       *ConfigManager
+	mail         *MailClient
+	registration *RegistrationService
+	jobs         *AccountJobManager
 }
 
-func NewAPI(store *Store, capy *CapyClient, models *ModelRouter, proxy *Proxy) *API {
+func NewAPI(store *Store, capy *CapyClient, models *ModelRouter, proxy *Proxy, config *ConfigManager) *API {
+	mail := NewMailClient(config)
+	registration := NewRegistrationService(config, store, capy, mail)
+	dataDir := ""
+	if dataPath := strings.TrimSpace(config.Snapshot().DataPath); dataPath != "" {
+		dataDir = filepath.Dir(dataPath)
+	}
 	return &API{
 		store: store, capy: capy, models: models, proxy: proxy,
-		keyLimiter: newAPIKeyLimiter(),
+		keyLimiter: newAPIKeyLimiter(), config: config, mail: mail,
+		registration: registration, jobs: NewAccountJobManager(registration, dataDir),
 	}
 }
 
@@ -227,6 +239,108 @@ func (a *API) HandleAccountLoginImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, synced)
+}
+
+func (a *API) HandleAccountRegister(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Name     string `json:"name"`
+		Note     string `json:"note"`
+	}
+	if !decodeJSONBody(w, r, &request, 16<<10) {
+		return
+	}
+	if strings.TrimSpace(request.Email) == "" {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请填写邮箱地址"})
+		return
+	}
+	job, err := a.jobs.StartRegister([]AccountJobItem{{
+		Email: request.Email, Password: request.Password, Name: request.Name, Note: request.Note,
+	}}, request.Note)
+	if err != nil {
+		writeAccountJobError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (a *API) HandleAccountRegisterBatch(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Emails []string `json:"emails"`
+		Note   string   `json:"note"`
+	}
+	if !decodeJSONBody(w, r, &request, 128<<10) {
+		return
+	}
+	items := make([]AccountJobItem, 0, len(request.Emails))
+	for _, email := range request.Emails {
+		if trimmed := strings.TrimSpace(email); trimmed != "" {
+			items = append(items, AccountJobItem{Email: trimmed, Note: request.Note})
+		}
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请至少提供一个邮箱地址"})
+		return
+	}
+	job, err := a.jobs.StartRegister(items, request.Note)
+	if err != nil {
+		writeAccountJobError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (a *API) HandleAccountCredentialBatchImport(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Accounts []struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+			Name     string `json:"name"`
+			Note     string `json:"note"`
+		} `json:"accounts"`
+	}
+	if !decodeJSONBody(w, r, &request, 512<<10) {
+		return
+	}
+	items := make([]AccountJobItem, 0, len(request.Accounts))
+	for _, account := range request.Accounts {
+		if strings.TrimSpace(account.Email) == "" || strings.TrimSpace(account.Password) == "" {
+			continue
+		}
+		items = append(items, AccountJobItem{Email: account.Email, Password: account.Password, Name: account.Name, Note: account.Note})
+	}
+	if len(items) == 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请至少提供一组有效的邮箱和密码"})
+		return
+	}
+	job, err := a.jobs.StartImport(items)
+	if err != nil {
+		writeAccountJobError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func writeAccountJobError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, ErrAccountJobRunning) {
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, errorResponse{Error: err.Error()})
+}
+
+func (a *API) HandleAccountJobs(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"data": a.jobs.List()})
+}
+
+func (a *API) HandleAccountJob(w http.ResponseWriter, r *http.Request) {
+	job, ok := a.jobs.Get(r.PathValue("id"))
+	if !ok {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "任务不存在"})
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func (a *API) HandleAccountUpdate(w http.ResponseWriter, r *http.Request) {

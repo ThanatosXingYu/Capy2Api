@@ -50,6 +50,10 @@ type Config struct {
 	ProxyURL                 string `json:"proxy_url,omitempty"`
 	CloudOnly                bool   `json:"cloud_only"`
 	CapyDeviceID             string `json:"capy_device_id,omitempty"`
+	MailAPIBaseURL           string `json:"mail_api_base_url,omitempty"`
+	MailAPIKey               string `json:"mail_api_key,omitempty"`
+	BrowserPath              string `json:"browser_path,omitempty"`
+	BrowserRemoteURL         string `json:"browser_remote_url,omitempty"`
 	AuditDebugEnabled        bool   `json:"audit_debug_enabled"`
 	SystemPromptEnabled      bool   `json:"system_prompt_enabled"`
 	SystemPrompt             string `json:"system_prompt"`
@@ -185,6 +189,14 @@ func normalizeConfig(config *Config) (bool, error) {
 		config.CapyClientID = clientID
 		changed = true
 	}
+	if strings.TrimSpace(config.MailAPIBaseURL) == "" {
+		config.MailAPIBaseURL = defaultMailAPIBaseURL
+		changed = true
+	}
+	config.MailAPIBaseURL = strings.TrimRight(strings.TrimSpace(config.MailAPIBaseURL), "/")
+	config.MailAPIKey = strings.TrimSpace(config.MailAPIKey)
+	config.BrowserPath = strings.TrimSpace(config.BrowserPath)
+	config.BrowserRemoteURL = strings.TrimSpace(config.BrowserRemoteURL)
 	if strings.TrimSpace(config.SystemPrompt) == "" {
 		config.SystemPrompt = defaultSystemPrompt
 		changed = true
@@ -414,8 +426,14 @@ func validateConfig(config Config) error {
 	for name, value := range map[string]string{
 		"capy_api_base_url":  config.CapyAPIBaseURL,
 		"clerk_api_base_url": config.ClerkAPIBaseURL,
+		"mail_api_base_url":  config.MailAPIBaseURL,
 	} {
 		if err := validateHTTPURL(name, value); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(config.BrowserRemoteURL) != "" {
+		if err := validateHTTPURL("browser_remote_url", config.BrowserRemoteURL); err != nil {
 			return err
 		}
 	}

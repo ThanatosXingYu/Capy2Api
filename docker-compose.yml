@@ -1,7 +1,7 @@
 services:
   capy2api:
     build: .
-    image: capy2api:latest
+    image: ${CAPY2API_IMAGE:-capy2api:latest}
     restart: unless-stopped
     ports:
       - "9487:9487"
@@ -16,3 +16,22 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+
+  device:
+    profiles: ["device"]
+    build:
+      context: .
+      dockerfile: Dockerfile.device
+    image: ${CAPY2API_DEVICE_IMAGE:-capy2api-device:latest}
+    restart: unless-stopped
+    environment:
+      CAPY_EMAIL: ${CAPY_EMAIL:-}
+      CAPY_PASSWORD: ${CAPY_PASSWORD:-}
+      CAPY_CDP_PORT: "9234"
+      CAPY_PROXY: ${CAPY_PROXY:-}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - capy-device-home:/home/capy
+
+volumes:
+  capy-device-home:

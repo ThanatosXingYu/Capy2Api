@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { AlertCircle, Download, Eye, FileWarning, Pause, Pencil, Play, Plus, RefreshCw, Search, Trash2, Upload, Users } from 'lucide-react';
+import { AlertCircle, Download, Eye, FileWarning, KeyRound, Pause, Pencil, Play, Plus, RefreshCw, Search, Trash2, Upload, UserPlus, Users } from 'lucide-react';
 import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Pagination, Skeleton, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow, Textarea, Tooltip, useDisclosure } from '@heroui/react';
 import { EmptyState, PageShell } from '../components/PageShell';
 import { useToast } from '../components/Toast';
-import { apiFetch, type Account, type AccountCredentialImportResponse, errorMessage, formatCredits, formatDateTime, formatTokens, jsonRequest } from '../api';
+import { apiFetch, type Account, type AccountCredentialImportResponse, type AccountJob, type AccountJobItem, errorMessage, formatCredits, formatDateTime, formatTokens, jsonRequest } from '../api';
 
 const statusMeta = {
   active: { label: '运行中', color: 'success' as const },
@@ -35,6 +35,133 @@ function balanceLabel(account: Account) {
   };
 }
 
+const jobTypeLabel: Record<AccountJob['type'], string> = {
+  register: '自动注册',
+  import_credentials: '邮箱密码导入',
+};
+
+const jobStatusMeta: Record<AccountJob['status'], { label: string; color: 'primary' | 'success' | 'warning' | 'danger' }> = {
+  running: { label: '进行中', color: 'primary' },
+  completed: { label: '已完成', color: 'success' },
+  partial: { label: '部分完成', color: 'warning' },
+  failed: { label: '失败', color: 'danger' },
+};
+
+const jobItemStatusMeta: Record<AccountJobItem['status'], { label: string; color: 'default' | 'primary' | 'success' | 'danger' }> = {
+  pending: { label: '等待中', color: 'default' },
+  running: { label: '进行中', color: 'primary' },
+  completed: { label: '成功', color: 'success' },
+  failed: { label: '失败', color: 'danger' },
+};
+
+function parseEmailLines(value: string) {
+  const seen = new Set<string>();
+  return value.split(/[\s,;]+/).map((item) => item.trim()).filter((item) => {
+    if (!item || !item.includes('@')) return false;
+    const lower = item.toLowerCase();
+    if (seen.has(lower)) return false;
+    seen.add(lower);
+    return true;
+  });
+}
+
+function parseCredentialLines(value: string) {
+  const rows: Array<{ email: string; password: string }> = [];
+  const seen = new Set<string>();
+  for (const rawLine of value.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    let email = '';
+    let password = '';
+    for (const separator of ['----', '\t', '|', ',']) {
+      const index = line.indexOf(separator);
+      if (index > 0) {
+        email = line.slice(0, index).trim();
+        password = line.slice(index + separator.length).trim();
+        break;
+      }
+    }
+    if (!email) {
+      const match = line.match(/^(\S+@\S+)\s+(.+)$/);
+      if (match) {
+        email = match[1].trim();
+        password = match[2].trim();
+      }
+    }
+    if (!email || !password) continue;
+    const lower = email.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    rows.push({ email, password });
+  }
+  return rows;
+}
+
+function downloadTextFile(filename: string, content: string, type: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+function csvCell(value: string | number | undefined | null) {
+  const text = String(value ?? '');
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
+function downloadJobJSON(job: AccountJob) {
+  const payload = {
+    job_id: job.id,
+    type: job.type,
+    status: job.status,
+    total: job.total,
+    succeeded: job.succeeded,
+    failed: job.failed,
+    created_at: job.created_at,
+    finished_at: job.finished_at || null,
+    accounts: job.items.map((item) => ({
+      email: item.email,
+      password: item.password || '',
+      name: item.name || item.user?.name || '',
+      note: item.note || '',
+      status: item.status,
+      error: item.error || '',
+      account_id: item.account_id || '',
+      user_id: item.user?.id || '',
+      org_id: item.org_id || '',
+      models: item.models || 0,
+      devices: item.devices || 0,
+    })),
+  };
+  downloadTextFile(`capy2api-${job.type}-${job.id}.json`, JSON.stringify(payload, null, 2), 'application/json;charset=utf-8');
+}
+
+function downloadJobCSV(job: AccountJob) {
+  const header = ['email', 'password', 'name', 'status', 'account_id', 'user_id', 'org_id', 'models', 'devices', 'error', 'note'];
+  const lines = [header.join(',')];
+  for (const item of job.items) {
+    lines.push([
+      item.email,
+      item.password || '',
+      item.name || item.user?.name || '',
+      item.status,
+      item.account_id || '',
+      item.user?.id || '',
+      item.org_id || '',
+      item.models || 0,
+      item.devices || 0,
+      item.error || '',
+      item.note || '',
+    ].map(csvCell).join(','));
+  }
+  downloadTextFile(`capy2api-${job.type}-${job.id}.csv`, `\uFEFF${lines.join('\r\n')}\r\n`, 'text/csv;charset=utf-8');
+}
+
 export default function AccountsPage() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [query, setQuery] = useState('');
@@ -54,11 +181,20 @@ export default function AccountsPage() {
   const [loginNote, setLoginNote] = useState('');
   const [loginCookie, setLoginCookie] = useState('');
   const [loginSessionID, setLoginSessionID] = useState('');
+  const [jobs, setJobs] = useState<AccountJob[]>([]);
+  const [registerEmails, setRegisterEmails] = useState('');
+  const [registerNote, setRegisterNote] = useState('');
+  const [credentialLines, setCredentialLines] = useState('');
+  const [credentialNote, setCredentialNote] = useState('');
+  const credentialFileInput = useRef<HTMLInputElement>(null);
+  const hadRunningJob = useRef(false);
   const loginModal = useDisclosure();
   const deleteModal = useDisclosure();
   const deleteErrorsModal = useDisclosure();
   const editModal = useDisclosure();
   const detailModal = useDisclosure();
+  const registerModal = useDisclosure();
+  const credentialImportModal = useDisclosure();
   const { showToast } = useToast();
 
   const load = useCallback(async () => {
@@ -74,6 +210,27 @@ export default function AccountsPage() {
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  const loadJobs = useCallback(async () => {
+    try {
+      const response = await apiFetch<{ data: AccountJob[] }>('/api/account-jobs');
+      const list = response.data || [];
+      setJobs(list);
+      const running = list.some((job) => job.status === 'running');
+      if (hadRunningJob.current && !running) await load();
+      hadRunningJob.current = running;
+    } catch {
+      // Job history is optional for the accounts page.
+    }
+  }, [load]);
+
+  useEffect(() => { void loadJobs(); }, [loadJobs]);
+
+  useEffect(() => {
+    if (!jobs.some((job) => job.status === 'running')) return;
+    const timer = window.setInterval(() => { void loadJobs(); }, 1500);
+    return () => window.clearInterval(timer);
+  }, [jobs, loadJobs]);
 
   const filtered = useMemo(() => {
     const normalized = query.trim().toLowerCase();
@@ -101,6 +258,105 @@ export default function AccountsPage() {
     setLoginCookie('');
     setLoginSessionID('');
     loginModal.onOpen();
+  };
+
+  const openRegisterModal = () => {
+    setRegisterEmails('');
+    setRegisterNote('');
+    registerModal.onOpen();
+  };
+
+  const startRegisterJob = async () => {
+    const emails = parseEmailLines(registerEmails);
+    if (emails.length === 0) {
+      showToast('error', '无法开始自动注册', '请至少填写一个有效邮箱地址');
+      return;
+    }
+    setBusy('register-job');
+    try {
+      const job = await apiFetch<AccountJob>('/api/accounts/register-batch', jsonRequest('POST', {
+        emails,
+        note: registerNote.trim(),
+      }));
+      registerModal.onClose();
+      setRegisterEmails('');
+      setRegisterNote('');
+      hadRunningJob.current = true;
+      setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+      showToast('success', '注册任务已开始', `正在后台注册 ${emails.length} 个账号，完成后可下载明文账号密码`);
+    } catch (requestError) {
+      showToast('error', '启动注册任务失败', errorMessage(requestError, '请检查 JesusMail、浏览器与代理配置'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const openCredentialImport = () => {
+    setCredentialLines('');
+    setCredentialNote('');
+    credentialImportModal.onOpen();
+  };
+
+  const handleCredentialFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      showToast('error', '文件过大', '请选择不超过 2 MB 的账号文本文件');
+      return;
+    }
+    try {
+      const text = await file.text();
+      let rows: string[] = [];
+      try {
+        const parsed: unknown = JSON.parse(text);
+        const source = Array.isArray(parsed)
+          ? parsed
+          : parsed && typeof parsed === 'object' && Array.isArray((parsed as { accounts?: unknown }).accounts)
+            ? (parsed as { accounts: unknown[] }).accounts
+            : [];
+        rows = source.flatMap((entry) => {
+          if (!entry || typeof entry !== 'object') return [];
+          const item = entry as { email?: unknown; password?: unknown };
+          return typeof item.email === 'string' && typeof item.password === 'string' ? [`${item.email},${item.password}`] : [];
+        });
+      } catch {
+        rows = text.split(/\r?\n/);
+      }
+      const next = rows.join('\n').trim();
+      if (!next) {
+        showToast('error', '文件没有可用账号', '支持每行“邮箱,密码”或包含 email/password 的 JSON 数组');
+        return;
+      }
+      setCredentialLines((current) => current.trim() ? `${current.trim()}\n${next}` : next);
+      showToast('success', '文件已读取', `已从“${file.name}”追加账号列表`);
+    } catch (requestError) {
+      showToast('error', '读取文件失败', errorMessage(requestError, '请检查文件内容'));
+    }
+  };
+
+  const startCredentialImport = async () => {
+    const accountsToImport = parseCredentialLines(credentialLines);
+    if (accountsToImport.length === 0) {
+      showToast('error', '无法导入账号', '每行填写“邮箱,密码”或“邮箱----密码”');
+      return;
+    }
+    setBusy('import-credentials-job');
+    try {
+      const job = await apiFetch<AccountJob>('/api/accounts/import-credentials', jsonRequest('POST', {
+        accounts: accountsToImport.map((item) => ({ ...item, note: credentialNote.trim() })),
+      }));
+      credentialImportModal.onClose();
+      setCredentialLines('');
+      setCredentialNote('');
+      hadRunningJob.current = true;
+      setJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+      showToast('success', '导入任务已开始', `正在后台登录并同步 ${accountsToImport.length} 个账号`);
+    } catch (requestError) {
+      showToast('error', '启动导入任务失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
   };
 
   const importLogin = async () => {
@@ -334,6 +590,9 @@ export default function AccountsPage() {
   const deviceCount = accounts.reduce((sum, account) => sum + connectedDevices(account).length, 0);
   const modelCount = new Set(accounts.flatMap((account) => account.models.map((model) => model.id))).size;
   const batchBusy = busy === 'sync:all' || busy === 'delete:errors';
+  const latestJob = jobs[0] || null;
+  const jobRunning = jobs.some((job) => job.status === 'running');
+  const latestJobStatus = latestJob ? jobStatusMeta[latestJob.status] || jobStatusMeta.failed : null;
 
   return (
     <PageShell title="账号管理" description="Capy 网页版登录态、设备配对与模型同步" action={{ label: '导入登录态', icon: Plus, onPress: openLoginImport }}>
@@ -346,6 +605,63 @@ export default function AccountsPage() {
           <Button isDisabled={Boolean(busy) || loading} isLoading={busy === 'export'} radius="sm" size="sm" startContent={busy === 'export' ? null : <Download size={15} />} variant="bordered" onPress={() => void exportCredentials()}>导出凭据</Button>
           <Button color="primary" isDisabled={Boolean(busy) || loading} isLoading={busy === 'import'} radius="sm" size="sm" startContent={busy === 'import' ? null : <Upload size={15} />} onPress={() => importInput.current?.click()}>导入凭据（可多选）</Button>
         </div>
+      </section>
+
+      <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
+        <div className="flex flex-col gap-3 border-b border-zinc-100 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex items-start gap-3">
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-sky-50 text-sky-700"><UserPlus size={18} /></span>
+            <div>
+              <h2 className="text-sm font-semibold text-zinc-900">自动注册与批量导入</h2>
+              <p className="mt-0.5 text-xs leading-5 text-zinc-500">使用 JesusMail 邮箱验证码与桌面 Chrome 自动注册 Capy 账号，或批量导入邮箱密码并自动登录。任务结果包含明文密码，请妥善保管下载文件。</p>
+            </div>
+          </div>
+          <div className="flex shrink-0 flex-wrap gap-2">
+            <Button color="primary" isDisabled={loading || jobRunning || Boolean(busy)} isLoading={busy === 'register-job'} radius="sm" size="sm" startContent={busy === 'register-job' ? null : <UserPlus size={15} />} onPress={openRegisterModal}>自动注册账号</Button>
+            <Button isDisabled={loading || jobRunning || Boolean(busy)} isLoading={busy === 'import-credentials-job'} radius="sm" size="sm" startContent={busy === 'import-credentials-job' ? null : <KeyRound size={15} />} variant="bordered" onPress={openCredentialImport}>批量导入邮箱密码</Button>
+          </div>
+        </div>
+        {latestJob ? (
+          <div className="space-y-4 p-4 sm:p-5">
+            <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-medium text-zinc-900">{jobTypeLabel[latestJob.type] || latestJob.type}</span>
+                  <Chip color={latestJobStatus?.color || 'default'} radius="sm" size="sm" variant="flat">{latestJobStatus?.label || latestJob.status}</Chip>
+                  <span className="text-xs text-zinc-500">{latestJob.completed}/{latestJob.total} · 成功 {latestJob.succeeded} · 失败 {latestJob.failed}</span>
+                </div>
+                <p className="text-xs text-zinc-400">开始于 {formatDateTime(latestJob.created_at)}{latestJob.finished_at ? ` · 完成于 ${formatDateTime(latestJob.finished_at)}` : ''}{latestJob.error ? ` · ${latestJob.error}` : ''}</p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button isDisabled={latestJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => downloadJobJSON(latestJob)}>下载 JSON</Button>
+                <Button isDisabled={latestJob.items.length === 0} radius="sm" size="sm" startContent={<Download size={14} />} variant="bordered" onPress={() => downloadJobCSV(latestJob)}>下载 CSV</Button>
+              </div>
+            </div>
+            <div>
+              <div className="h-1.5 overflow-hidden rounded-full bg-zinc-100"><div className="h-full rounded-full bg-blue-500 transition-all" style={{ width: `${Math.round((latestJob.completed / Math.max(1, latestJob.total)) * 100)}%` }} /></div>
+              <div className="mt-3 overflow-x-auto rounded-md border border-zinc-200">
+                <Table aria-label="账号任务明细" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-2.5 text-xs' }}>
+                  <TableHeader><TableColumn>邮箱</TableColumn><TableColumn>明文密码</TableColumn><TableColumn>状态</TableColumn><TableColumn>结果</TableColumn></TableHeader>
+                  <TableBody items={latestJob.items}>
+                    {(item) => {
+                      const itemStatus = jobItemStatusMeta[item.status] || jobItemStatusMeta.failed;
+                      return (
+                        <TableRow key={item.email}>
+                          <TableCell><span className="font-medium text-zinc-800">{item.email}</span>{item.note ? <p className="mt-0.5 max-w-48 truncate text-[11px] text-zinc-400" title={item.note}>{item.note}</p> : null}</TableCell>
+                          <TableCell><code className="whitespace-nowrap font-mono text-xs text-zinc-700">{item.password || '—'}</code></TableCell>
+                          <TableCell><Chip color={itemStatus.color} radius="sm" size="sm" variant="flat">{itemStatus.label}</Chip></TableCell>
+                          <TableCell><div className="min-w-40 text-zinc-500">{item.status === 'completed' ? `${item.account_id || ''}${item.models ? ` · ${item.models} 模型` : ''}${item.devices ? ` · ${item.devices} 设备` : ''}` : item.error || '—'}</div></TableCell>
+                        </TableRow>
+                      );
+                    }}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="px-4 py-4 text-sm text-zinc-500 sm:px-5">尚无账号任务。自动注册与批量导入会在后台串行执行，完成后可在此下载包含明文邮箱和密码的结果文件。</div>
+        )}
       </section>
 
       <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
@@ -445,6 +761,56 @@ export default function AccountsPage() {
           <Pagination aria-label="账号列表分页" isCompact showControls page={page} total={totalPages} onChange={setPage} />
         </div>
       </section>
+
+      <Modal isOpen={registerModal.isOpen} isDismissable={busy !== 'register-job'} radius="sm" size="lg" onOpenChange={registerModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>自动注册 Capy 账号</ModalHeader>
+          <ModalBody>
+            <div className="space-y-4">
+              <div className="rounded-md border border-sky-200 bg-sky-50 p-4 text-xs leading-5 text-sky-800">
+                <p className="font-medium">自动注册流程</p>
+                <ol className="mt-2 list-decimal space-y-1 pl-4">
+                  <li>通过本机桌面 Chrome 打开 Capy 注册页并填写邮箱与随机密码。</li>
+                  <li>自动点击 Cloudflare Turnstile 验证，随后通过 JesusMail API 读取 6 位邮箱验证码。</li>
+                  <li>完成 Capy 初始化后保存登录态并同步组织、设备与模型。</li>
+                </ol>
+                <p className="mt-2">每个账号的随机密码会显示在任务结果中，可下载 JSON/CSV 保存。请先在系统设置中配置 JesusMail API Key 和可用的桌面 Chrome。</p>
+              </div>
+              <Textarea isRequired label="邮箱列表" labelPlacement="outside" minRows={6} placeholder={'每行一个 JesusMail 邮箱，例如：\n00577p34eap34g@mail.qlu.edu.kg\n00k19nm2nfn6hp@mail.qlu.edu.kg'} radius="sm" value={registerEmails} onValueChange={setRegisterEmails} />
+              <Textarea label="备注（可选）" labelPlacement="outside" minRows={2} placeholder="为本次注册的账号添加统一备注" radius="sm" value={registerNote} onValueChange={setRegisterNote} />
+            </div>
+          </ModalBody>
+          <ModalFooter>
+            <Button isDisabled={busy === 'register-job'} radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="primary" isLoading={busy === 'register-job'} radius="sm" onPress={() => void startRegisterJob()}>开始自动注册</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={credentialImportModal.isOpen} isDismissable={busy !== 'import-credentials-job'} radius="sm" size="lg" onOpenChange={credentialImportModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>批量导入邮箱密码</ModalHeader>
+          <ModalBody>
+            <div className="space-y-4">
+              <div className="rounded-md border border-blue-200 bg-blue-50 p-4 text-xs leading-5 text-blue-800">
+                <p className="font-medium">每行一个账号</p>
+                <p className="mt-1">支持 <code className="rounded bg-blue-100 px-1 font-mono">邮箱,密码</code>、<code className="rounded bg-blue-100 px-1 font-mono">邮箱----密码</code>、<code className="rounded bg-blue-100 px-1 font-mono">邮箱|密码</code> 或空格分隔；通过 Clerk 密码登录并导入登录态。也可以从 .txt / .csv / .json 文件读取。</p>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-medium text-zinc-800">邮箱和密码</span>
+                <input ref={credentialFileInput} accept=".txt,.csv,.json,text/plain,text/csv,application/json" aria-label="选择邮箱密码文件" className="hidden" type="file" onChange={(event) => void handleCredentialFile(event)} />
+                <Button isDisabled={busy === 'import-credentials-job'} radius="sm" size="sm" startContent={<Upload size={14} />} variant="bordered" onPress={() => credentialFileInput.current?.click()}>选择文件</Button>
+              </div>
+              <Textarea aria-label="邮箱和密码列表" minRows={7} placeholder={'example1@mail.qlu.edu.kg,CapyPass123!\nexample2@mail.qlu.edu.kg----CapyPass456!'} radius="sm" value={credentialLines} onValueChange={setCredentialLines} />
+              <Input label="备注（可选）" labelPlacement="outside" placeholder="为导入的账号添加统一备注" radius="sm" value={credentialNote} onValueChange={setCredentialNote} />
+            </div>
+          </ModalBody>
+          <ModalFooter>
+            <Button isDisabled={busy === 'import-credentials-job'} radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="primary" isLoading={busy === 'import-credentials-job'} radius="sm" onPress={() => void startCredentialImport()}>开始导入</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
 
       <Modal isOpen={loginModal.isOpen} radius="sm" size="lg" onOpenChange={loginModal.onOpenChange}>
         <ModalContent>{(onClose) => <>

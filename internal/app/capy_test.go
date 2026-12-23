@@ -203,7 +203,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 	env.capy = NewCapyClient(config, store)
 	env.models = NewModelRouter(store)
 	env.proxy = NewProxy(config, store, env.models, env.capy)
-	env.handler = NewAPI(store, env.capy, env.models, env.proxy)
+	env.handler = NewAPI(store, env.capy, env.models, env.proxy, config)
 	return env
 }
 

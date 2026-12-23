@@ -1,4 +1,4 @@
-FROM node:22-alpine AS frontend
+FROM node:24-alpine AS frontend
 WORKDIR /src/frontend
 COPY frontend/package*.json ./
 RUN npm ci
@@ -22,7 +22,6 @@ RUN apk add --no-cache ca-certificates tzdata \
     && chown capy2api:capy2api /data
 COPY --from=backend /out/capy2api /usr/local/bin/capy2api
 WORKDIR /data
-USER capy2api
 ENV CAPY2API_CONFIG=/data/config.json \
     TZ=Asia/Shanghai
 EXPOSE 9487

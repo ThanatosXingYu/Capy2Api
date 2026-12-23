@@ -215,6 +215,34 @@ export interface AccountCredentialImportResponse {
   errors?: Array<{ name?: string; user_id?: string; error: string }>;
 }
 
+export interface AccountJobItem {
+  email: string;
+  password?: string;
+  name?: string;
+  note?: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  error?: string;
+  account_id?: string;
+  user?: UserInfo;
+  org_id?: string;
+  models?: number;
+  devices?: number;
+}
+
+export interface AccountJob {
+  id: string;
+  type: 'register' | 'import_credentials';
+  status: 'running' | 'completed' | 'partial' | 'failed';
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  created_at: string;
+  finished_at?: string;
+  items: AccountJobItem[];
+  error?: string;
+}
+
 export interface AuditRecordSummary {
   id: string;
   timestamp: string;
@@ -283,6 +311,10 @@ export interface SettingsResponse {
   proxy_url: string;
   cloud_only: boolean;
   capy_device_id: string;
+  mail_api_base_url: string;
+  mail_api_key_configured: boolean;
+  browser_path: string;
+  browser_remote_url: string;
   audit_debug_enabled: boolean;
   system_prompt_enabled: boolean;
   system_prompt: string;

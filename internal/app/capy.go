@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -72,6 +73,8 @@ func NewCapyClient(config *ConfigManager, store *Store) *CapyClient {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 100
 	transport.MaxIdleConnsPerHost = 20
+	transport.DialContext = (&net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	transport.TLSHandshakeTimeout = 30 * time.Second
 	transport.ResponseHeaderTimeout = 60 * time.Second
 	transport.Proxy = func(request *http.Request) (*url.URL, error) {
 		if proxyURL := strings.TrimSpace(config.Snapshot().ProxyURL); proxyURL != "" {

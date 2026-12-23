@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { AlertCircle, ArrowUpCircle, Bug, Check, ExternalLink, Github, KeyRound, Network, RefreshCw, RotateCcw, Save, Settings2, ShieldAlert, Trash2 } from 'lucide-react';
+import { AlertCircle, ArrowUpCircle, Bug, Check, ExternalLink, Github, KeyRound, Mail, Monitor, Network, RefreshCw, RotateCcw, Save, Settings2, ShieldAlert, Trash2 } from 'lucide-react';
 import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Skeleton, Switch, Textarea, useDisclosure } from '@heroui/react';
 import { PageShell, StatusDot } from '../components/PageShell';
 import { useToast } from '../components/Toast';
@@ -7,15 +7,19 @@ import { apiFetch, type AuditCleanupResponse, type SettingsResponse, type Versio
 
 type SettingsForm = Pick<SettingsResponse,
   'capy_api_base_url' | 'clerk_api_base_url' | 'capy_client_id' | 'capy_client_surface' | 'capy_client_features' |
-  'capy_timezone' | 'proxy_url' | 'cloud_only' | 'capy_device_id' | 'audit_debug_enabled' |
-  'system_prompt_enabled' | 'system_prompt' | 'request_timeout_seconds' | 'audit_retention_days' | 'audit_detail_retention_days'>;
+  'capy_timezone' | 'proxy_url' | 'cloud_only' | 'capy_device_id' | 'mail_api_base_url' |
+  'browser_path' | 'browser_remote_url' | 'audit_debug_enabled' |
+  'system_prompt_enabled' | 'system_prompt' | 'request_timeout_seconds' | 'audit_retention_days' | 'audit_detail_retention_days'> & {
+  mail_api_key: string;
+};
 type AuditCleanupTarget = 'records' | 'details';
 
 const emptyForm: SettingsForm = {
   capy_api_base_url: '', clerk_api_base_url: '', capy_client_id: '', capy_client_surface: '', capy_client_features: '',
-  capy_timezone: '', proxy_url: '', cloud_only: false, capy_device_id: '', audit_debug_enabled: false,
+  capy_timezone: '', proxy_url: '', cloud_only: false, capy_device_id: '', mail_api_base_url: '',
+  browser_path: '', browser_remote_url: '', audit_debug_enabled: false,
   system_prompt_enabled: false, system_prompt: '', request_timeout_seconds: 120,
-  audit_retention_days: 30, audit_detail_retention_days: 30,
+  audit_retention_days: 30, audit_detail_retention_days: 30, mail_api_key: '',
 };
 
 function settingsForm(response: SettingsResponse): SettingsForm {
@@ -29,12 +33,16 @@ function settingsForm(response: SettingsResponse): SettingsForm {
     proxy_url: response.proxy_url,
     cloud_only: response.cloud_only,
     capy_device_id: response.capy_device_id,
+    mail_api_base_url: response.mail_api_base_url,
+    browser_path: response.browser_path,
+    browser_remote_url: response.browser_remote_url,
     audit_debug_enabled: response.audit_debug_enabled,
     system_prompt_enabled: response.system_prompt_enabled,
     system_prompt: response.system_prompt,
     request_timeout_seconds: response.request_timeout_seconds,
     audit_retention_days: response.audit_retention_days,
     audit_detail_retention_days: response.audit_detail_retention_days,
+    mail_api_key: '',
   };
 }
 
@@ -106,7 +114,7 @@ export default function SettingsPage() {
 
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!form.capy_api_base_url.trim() || !form.clerk_api_base_url.trim() || !form.capy_client_id.trim() || !form.capy_client_surface.trim() || !form.capy_timezone.trim()) {
+    if (!form.capy_api_base_url.trim() || !form.clerk_api_base_url.trim() || !form.capy_client_id.trim() || !form.capy_client_surface.trim() || !form.capy_timezone.trim() || !form.mail_api_base_url.trim()) {
       setError('必填设置不能为空');
       showToast('error', '保存设置失败', '必填设置不能为空');
       return;
@@ -203,7 +211,9 @@ export default function SettingsPage() {
     form.capy_client_id !== settings?.capy_client_id || form.capy_client_surface !== settings?.capy_client_surface ||
     form.capy_client_features !== settings?.capy_client_features || form.capy_timezone !== settings?.capy_timezone ||
     form.proxy_url !== settings?.proxy_url || form.cloud_only !== settings?.cloud_only ||
-    form.capy_device_id !== settings?.capy_device_id || form.audit_debug_enabled !== settings?.audit_debug_enabled ||
+    form.capy_device_id !== settings?.capy_device_id || form.mail_api_base_url !== settings?.mail_api_base_url ||
+    form.browser_path !== settings?.browser_path || form.browser_remote_url !== settings?.browser_remote_url ||
+    Boolean(form.mail_api_key) || form.audit_debug_enabled !== settings?.audit_debug_enabled ||
     form.system_prompt_enabled !== settings?.system_prompt_enabled || form.system_prompt !== settings?.system_prompt ||
     form.request_timeout_seconds !== settings?.request_timeout_seconds || form.audit_retention_days !== settings?.audit_retention_days ||
     form.audit_detail_retention_days !== settings?.audit_detail_retention_days || Boolean(adminPassword)
@@ -266,6 +276,22 @@ export default function SettingsPage() {
               </div>
             </div>
           )}
+        </section>
+
+        <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
+          <div className="flex items-center gap-3 border-b border-zinc-100 px-5 py-4 sm:px-6"><span className="flex h-9 w-9 items-center justify-center rounded-lg bg-sky-50 text-sky-700"><Mail size={18} /></span><div><h2 className="text-sm font-semibold text-zinc-900">账号注册与 JesusMail</h2><p className="mt-0.5 text-xs text-zinc-500">自动注册账号时读取邮箱验证码，并采集 Capy 登录态</p></div></div>
+          <div className="grid gap-5 px-5 py-6 sm:grid-cols-2 sm:px-6">
+            <Input isRequired description="JesusMail 公共 API 地址，默认 https://mail.qlu.edu.kg" label="邮箱 API 地址" labelPlacement="outside" radius="sm" value={form.mail_api_base_url} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('mail_api_base_url', value)} />
+            <Input description={settings?.mail_api_key_configured ? '已配置 JesusMail API Key；留空表示保持当前值' : '尚未配置 JesusMail API Key，自动注册前请先填写'} label="JesusMail API Key" labelPlacement="outside" placeholder={settings?.mail_api_key_configured ? '已配置，留空保持不变' : '输入 JesusMail API Key'} radius="sm" type="password" value={form.mail_api_key} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('mail_api_key', value)} />
+            <div className="sm:col-span-2">
+              <div className="flex items-center gap-2 text-xs text-zinc-500"><Monitor size={14} /><span>自动注册依赖本机桌面 Chrome 通过 Cloudflare Turnstile。Docker 内的 Linux Chromium 通常会被 Turnstile 拦截；推荐配置宿主机 Chrome 路径，或连接已开启远程调试的桌面 Chrome。</span></div>
+            </div>
+            <Input description="可选，例如 C:/Program Files/Google/Chrome/Application/chrome.exe；留空自动查找 Chrome/Edge" label="浏览器路径" labelPlacement="outside" placeholder="C:/Program Files/Google/Chrome/Application/chrome.exe" radius="sm" value={form.browser_path} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('browser_path', value)} />
+            <Input description="可选，例如 http://127.0.0.1:9222；配置后优先连接该 Chrome 远程调试地址" label="浏览器远程调试地址" labelPlacement="outside" placeholder="http://127.0.0.1:9222" radius="sm" value={form.browser_remote_url} classNames={{ input: 'font-mono text-sm' }} onValueChange={(value) => update('browser_remote_url', value)} />
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-5 text-amber-800 sm:col-span-2">
+              自动注册会通过 JesusMail 读取 6 位邮箱验证码并完成 Capy 初始化流程。任务结果会包含明文邮箱与密码，请在“账号管理”下载后妥善保管。
+            </div>
+          </div>
         </section>
 
         <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
