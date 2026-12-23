@@ -138,7 +138,7 @@ try {
             "."
         ) -WorkingDirectory $sourceRoot
 
-        foreach ($file in @("README.md", "README.zh-CN.md", "LICENSE", "config.example.json")) {
+        foreach ($file in @("README.md", "README.en.md", "LICENSE", "config.example.json")) {
             Copy-Item -LiteralPath (Join-Path $repositoryRoot $file) -Destination $targetStage
         }
 
