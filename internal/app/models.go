@@ -1,0 +1,286 @@
+package app
+
+import (
+	"crypto/rand"
+	"errors"
+	"math/big"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+type ModelView struct {
+	ID                  string            `json:"id"`
+	Alias               string            `json:"alias"`
+	Upstream            string            `json:"upstream"`
+	Provider            string            `json:"provider"`
+	Name                string            `json:"name"`
+	ContextWindow       int64             `json:"context_window"`
+	OutputLimit         int64             `json:"output_limit"`
+	Enabled             bool              `json:"enabled"`
+	AccountCount        int               `json:"account_count"`
+	Accounts            []string          `json:"accounts"`
+	ResponsesChatCompat bool              `json:"responses_chat_compat"`
+	Efforts             []string          `json:"efforts,omitempty"`
+	DefaultEffort       string            `json:"default_effort,omitempty"`
+	Ads                 bool              `json:"ads,omitempty"`
+	OptionalAds         bool              `json:"optional_ads,omitempty"`
+	Unavailable         string            `json:"unavailable,omitempty"`
+	Pricing             *CapyModelPricing `json:"pricing,omitempty"`
+}
+
+type ModelRoute struct {
+	Requested           string
+	Upstream            string
+	Alias               string
+	ResponsesChatCompat bool
+	Model               CapyModel
+	Account             Account
+}
+
+type ModelRouter struct {
+	store    *Store
+	mu       sync.Mutex
+	next     map[string]int
+	bindings map[routeBindingKey]string
+}
+
+type routeBindingKey struct {
+	APIKeyID string
+	Model    string
+}
+
+type modelCandidate struct {
+	account Account
+	model   CapyModel
+}
+
+func NewModelRouter(store *Store) *ModelRouter {
+	return &ModelRouter{store: store, next: map[string]int{}, bindings: map[routeBindingKey]string{}}
+}
+
+func (r *ModelRouter) Catalog() []ModelView {
+	type aggregate struct {
+		view         ModelView
+		accounts     map[string]struct{}
+		available    bool
+		unavailable  string
+	}
+	aggregates := map[string]*aggregate{}
+	accounts := r.store.Accounts()
+	for _, account := range accounts {
+		for _, model := range account.Models {
+			if strings.TrimSpace(model.ID) == "" {
+				continue
+			}
+			entry := aggregates[model.ID]
+			if entry == nil {
+				entry = &aggregate{
+					view: ModelView{
+						ID: model.ID, Alias: model.ID, Upstream: model.ID, Provider: model.Provider, Name: model.Name,
+						ContextWindow: model.Limits.Context, OutputLimit: model.Limits.Output,
+						Enabled: true, ResponsesChatCompat: defaultResponsesChatCompat(model.ID),
+						Efforts: append([]string(nil), model.Efforts...), DefaultEffort: model.DefaultEffort,
+						Ads: model.Ads, OptionalAds: model.OptionalAds, Pricing: model.Pricing,
+					},
+					accounts: map[string]struct{}{},
+				}
+				aggregates[model.ID] = entry
+			}
+			entry.accounts[account.ID] = struct{}{}
+			if model.Unavailable == "" {
+				entry.available = true
+			} else if entry.unavailable == "" {
+				entry.unavailable = model.Unavailable
+			}
+			if entry.view.Name == "" {
+				entry.view.Name = model.Name
+			}
+			if entry.view.Provider == "" {
+				entry.view.Provider = model.Provider
+			}
+			if entry.view.ContextWindow == 0 {
+				entry.view.ContextWindow = model.Limits.Context
+			}
+			if entry.view.OutputLimit == 0 {
+				entry.view.OutputLimit = model.Limits.Output
+			}
+			if len(entry.view.Efforts) == 0 && len(model.Efforts) > 0 {
+				entry.view.Efforts = append([]string(nil), model.Efforts...)
+			}
+			if entry.view.DefaultEffort == "" {
+				entry.view.DefaultEffort = model.DefaultEffort
+			}
+			if entry.view.Pricing == nil {
+				entry.view.Pricing = model.Pricing
+			}
+		}
+	}
+	settings := r.store.ModelSettings()
+	result := make([]ModelView, 0, len(aggregates))
+	for upstream, entry := range aggregates {
+		if !entry.available {
+			entry.view.Unavailable = entry.unavailable
+		}
+		if setting, ok := settings[upstream]; ok {
+			entry.view.Alias = setting.Alias
+			entry.view.Enabled = setting.Enabled
+			entry.view.ResponsesChatCompat = setting.ResponsesChatCompat
+		}
+		entry.view.Accounts = make([]string, 0, len(entry.accounts))
+		for id := range entry.accounts {
+			entry.view.Accounts = append(entry.view.Accounts, id)
+		}
+		sort.Strings(entry.view.Accounts)
+		entry.view.AccountCount = len(entry.view.Accounts)
+		result = append(result, entry.view)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Alias < result[j].Alias })
+	return result
+}
+
+func defaultResponsesChatCompat(string) bool {
+	return true
+}
+
+func (r *ModelRouter) Resolve(requested string, key APIKey) (ModelRoute, error) {
+	return r.ResolveWithStrategy(requested, key, normalizeRouteStrategy(key.RouteStrategy))
+}
+
+func (r *ModelRouter) ResolveWithStrategy(requested string, key APIKey, strategy string) (ModelRoute, error) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return ModelRoute{}, errors.New("model is required")
+	}
+	var selected *ModelView
+	for _, model := range r.Catalog() {
+		if model.Enabled && (model.Alias == requested || model.Upstream == requested) {
+			copy := model
+			selected = &copy
+			break
+		}
+	}
+	if selected == nil {
+		return ModelRoute{}, errors.New("model is not available")
+	}
+	if len(key.AllowedModels) > 0 && !containsString(key.AllowedModels, requested) && !containsString(key.AllowedModels, selected.Upstream) && !containsString(key.AllowedModels, selected.Alias) {
+		return ModelRoute{}, errors.New("API key is not allowed to use this model")
+	}
+	var candidates []modelCandidate
+	for _, accountView := range r.store.Accounts() {
+		if !accountView.Enabled || accountView.Status != "active" || strings.TrimSpace(accountView.OrgID) == "" {
+			continue
+		}
+		account, _, _, err := r.store.Account(accountView.ID)
+		if err != nil {
+			continue
+		}
+		for _, model := range account.Models {
+			if model.ID == selected.Upstream && model.Unavailable == "" {
+				candidates = append(candidates, modelCandidate{account: account, model: model})
+				break
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return ModelRoute{}, errors.New("no active account is available for this model")
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		return candidates[i].account.ConsecutiveErr < candidates[j].account.ConsecutiveErr
+	})
+	strategy = normalizeRouteStrategy(strategy)
+	index := 0
+	persistBinding := false
+	if strategy == RouteStrategyFill {
+		bindingKey := routeBindingKey{APIKeyID: key.ID, Model: selected.Upstream}
+		assignments := r.store.APIKeyRouteAssignments(selected.Upstream)
+		r.mu.Lock()
+		boundAccountID := r.bindings[bindingKey]
+		if boundAccountID == "" && key.RouteBindings != nil {
+			boundAccountID = key.RouteBindings[selected.Upstream].AccountID
+		}
+		for candidateIndex, candidate := range candidates {
+			if candidate.account.ID == boundAccountID {
+				index = candidateIndex
+				break
+			}
+		}
+		if boundAccountID == "" || candidates[index].account.ID != boundAccountID {
+			for binding, accountID := range r.bindings {
+				if binding.Model == selected.Upstream {
+					assignments[binding.APIKeyID] = accountID
+				}
+			}
+			delete(assignments, key.ID)
+			index = leastUsedCandidateIndex(candidates, assignments, r.next[selected.Upstream])
+			r.next[selected.Upstream]++
+			persistBinding = true
+		}
+		r.bindings[bindingKey] = candidates[index].account.ID
+		r.mu.Unlock()
+		if persistBinding && key.ID != "" {
+			_ = r.store.SetAPIKeyRouteBinding(key.ID, selected.Upstream, candidates[index].account.ID)
+		}
+	} else {
+		index = randomCandidateIndex(len(candidates))
+	}
+	choice := candidates[index]
+	return ModelRoute{
+		Requested: requested, Upstream: selected.Upstream, Alias: selected.Alias,
+		ResponsesChatCompat: selected.ResponsesChatCompat,
+		Model:               choice.model, Account: choice.account,
+	}, nil
+}
+
+func leastUsedCandidateIndex(candidates []modelCandidate, assignments map[string]string, offset int) int {
+	counts := make(map[string]int, len(candidates))
+	for _, accountID := range assignments {
+		counts[accountID]++
+	}
+	minimum := -1
+	indices := make([]int, 0, len(candidates))
+	for index, candidate := range candidates {
+		count := counts[candidate.account.ID]
+		if minimum == -1 || count < minimum {
+			minimum = count
+			indices = indices[:0]
+			indices = append(indices, index)
+			continue
+		}
+		if count == minimum {
+			indices = append(indices, index)
+		}
+	}
+	return indices[offset%len(indices)]
+}
+
+func randomCandidateIndex(size int) int {
+	if size <= 1 {
+		return 0
+	}
+	value, err := rand.Int(rand.Reader, big.NewInt(int64(size)))
+	if err != nil {
+		return int(time.Now().UnixNano() % int64(size))
+	}
+	return int(value.Int64())
+}
+
+func (r *ModelRouter) ForgetAPIKeyRoutes(keyID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for binding := range r.bindings {
+		if binding.APIKeyID == keyID {
+			delete(r.bindings, binding)
+		}
+	}
+}
+
+func containsString(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
+}

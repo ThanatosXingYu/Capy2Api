@@ -1,0 +1,172 @@
+package app
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"time"
+)
+
+type settingsResponse struct {
+	ListenAddress            string    `json:"listen_address"`
+	DataPath                 string    `json:"data_path"`
+	CapyAPIBaseURL           string    `json:"capy_api_base_url"`
+	ClerkAPIBaseURL          string    `json:"clerk_api_base_url"`
+	CapyClientID             string    `json:"capy_client_id"`
+	CapyClientSurface        string    `json:"capy_client_surface"`
+	CapyClientFeatures       string    `json:"capy_client_features"`
+	CapyTimezone             string    `json:"capy_timezone"`
+	ProxyURL                 string    `json:"proxy_url"`
+	CloudOnly                bool      `json:"cloud_only"`
+	CapyDeviceID             string    `json:"capy_device_id"`
+	AuditDebugEnabled        bool      `json:"audit_debug_enabled"`
+	SystemPromptEnabled      bool      `json:"system_prompt_enabled"`
+	SystemPrompt             string    `json:"system_prompt"`
+	DefaultSystemPrompt      string    `json:"default_system_prompt"`
+	RequestTimeoutSecs       int       `json:"request_timeout_seconds"`
+	AuditRetentionDays       int       `json:"audit_retention_days"`
+	AuditDetailRetentionDays int       `json:"audit_detail_retention_days"`
+	DefaultPassword          bool      `json:"default_password"`
+	LoadedAt                 time.Time `json:"loaded_at"`
+}
+
+type updateSettingsRequest struct {
+	CapyAPIBaseURL           *string `json:"capy_api_base_url"`
+	ClerkAPIBaseURL          *string `json:"clerk_api_base_url"`
+	CapyClientID             *string `json:"capy_client_id"`
+	CapyClientSurface        *string `json:"capy_client_surface"`
+	CapyClientFeatures       *string `json:"capy_client_features"`
+	CapyTimezone             *string `json:"capy_timezone"`
+	ProxyURL                 *string `json:"proxy_url"`
+	CloudOnly                *bool   `json:"cloud_only"`
+	CapyDeviceID             *string `json:"capy_device_id"`
+	AdminPassword            *string `json:"admin_password"`
+	AuditDebugEnabled        *bool   `json:"audit_debug_enabled"`
+	SystemPromptEnabled      *bool   `json:"system_prompt_enabled"`
+	SystemPrompt             *string `json:"system_prompt"`
+	RequestTimeoutSecs       *int    `json:"request_timeout_seconds"`
+	AuditRetentionDays       *int    `json:"audit_retention_days"`
+	AuditDetailRetentionDays *int    `json:"audit_detail_retention_days"`
+}
+
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+func handleGetSettings(config *ConfigManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeSettingsResponse(w, http.StatusOK, config.Snapshot())
+	}
+}
+
+func handleUpdateSettings(config *ConfigManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 128<<10)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+
+		var request updateSettingsRequest
+		if err := decoder.Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid request body"})
+			return
+		}
+		if err := ensureJSONEOF(decoder); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: "invalid request body"})
+			return
+		}
+
+		updated := config.Snapshot().Config
+		if request.CapyAPIBaseURL != nil {
+			updated.CapyAPIBaseURL = *request.CapyAPIBaseURL
+		}
+		if request.ClerkAPIBaseURL != nil {
+			updated.ClerkAPIBaseURL = *request.ClerkAPIBaseURL
+		}
+		if request.CapyClientID != nil {
+			updated.CapyClientID = *request.CapyClientID
+		}
+		if request.CapyClientSurface != nil {
+			updated.CapyClientSurface = *request.CapyClientSurface
+		}
+		if request.CapyClientFeatures != nil {
+			updated.CapyClientFeatures = *request.CapyClientFeatures
+		}
+		if request.CapyTimezone != nil {
+			updated.CapyTimezone = *request.CapyTimezone
+		}
+		if request.ProxyURL != nil {
+			updated.ProxyURL = *request.ProxyURL
+		}
+		if request.CloudOnly != nil {
+			updated.CloudOnly = *request.CloudOnly
+		}
+		if request.CapyDeviceID != nil {
+			updated.CapyDeviceID = *request.CapyDeviceID
+		}
+		if request.AdminPassword != nil {
+			updated.AdminPassword = *request.AdminPassword
+		}
+		if request.AuditDebugEnabled != nil {
+			updated.AuditDebugEnabled = *request.AuditDebugEnabled
+		}
+		if request.SystemPromptEnabled != nil {
+			updated.SystemPromptEnabled = *request.SystemPromptEnabled
+		}
+		if request.SystemPrompt != nil {
+			updated.SystemPrompt = *request.SystemPrompt
+		}
+		if request.RequestTimeoutSecs != nil {
+			updated.RequestTimeoutSecs = *request.RequestTimeoutSecs
+		}
+		if request.AuditRetentionDays != nil {
+			updated.AuditRetentionDays = *request.AuditRetentionDays
+		}
+		if request.AuditDetailRetentionDays != nil {
+			updated.AuditDetailRetentionDays = *request.AuditDetailRetentionDays
+		}
+		if err := config.Update(updated); err != nil {
+			writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+			return
+		}
+
+		writeSettingsResponse(w, http.StatusOK, config.Snapshot())
+	}
+}
+
+func ensureJSONEOF(decoder *json.Decoder) error {
+	var value any
+	err := decoder.Decode(&value)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("multiple JSON values")
+	}
+	return err
+}
+
+func writeSettingsResponse(w http.ResponseWriter, status int, snapshot ConfigSnapshot) {
+	writeJSON(w, status, settingsResponse{
+		ListenAddress: snapshot.ListenAddress, DataPath: snapshot.DataPath,
+		CapyAPIBaseURL: snapshot.CapyAPIBaseURL, ClerkAPIBaseURL: snapshot.ClerkAPIBaseURL,
+		CapyClientID: snapshot.CapyClientID, CapyClientSurface: snapshot.CapyClientSurface,
+		CapyClientFeatures: snapshot.CapyClientFeatures, CapyTimezone: snapshot.CapyTimezone,
+		ProxyURL: snapshot.ProxyURL, CloudOnly: snapshot.CloudOnly, CapyDeviceID: snapshot.CapyDeviceID,
+		AuditDebugEnabled: snapshot.AuditDebugEnabled,
+		SystemPromptEnabled: snapshot.SystemPromptEnabled, SystemPrompt: snapshot.SystemPrompt,
+		DefaultSystemPrompt: defaultSystemPrompt,
+		RequestTimeoutSecs:  snapshot.RequestTimeoutSecs,
+		AuditRetentionDays: snapshot.AuditRetentionDays, AuditDetailRetentionDays: snapshot.AuditDetailRetentionDays,
+		DefaultPassword: defaultAdminPasswordActive(snapshot.AdminPassword), LoadedAt: snapshot.LoadedAt,
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		log.Printf("encode JSON response: %v", err)
+	}
+}

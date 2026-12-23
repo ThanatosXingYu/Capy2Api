@@ -1,0 +1,1098 @@
+package app
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type Proxy struct {
+	config *ConfigManager
+	store  *Store
+	router *ModelRouter
+	capy   *CapyClient
+}
+
+type tokenUsage struct {
+	Input     int64
+	Output    int64
+	Cached    int64
+	Reasoning int64
+}
+
+type auditResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	captureBody bool
+	body        bytes.Buffer
+}
+
+func (w *auditResponseWriter) WriteHeader(status int) {
+	if w.status != 0 {
+		return
+	}
+	w.status = status
+	if status >= http.StatusBadRequest {
+		w.captureBody = true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *auditResponseWriter) Write(data []byte) (int, error) {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	written, err := w.ResponseWriter.Write(data)
+	if written > 0 && w.captureBody {
+		_, _ = w.body.Write(data[:written])
+	}
+	return written, err
+}
+
+func (w *auditResponseWriter) Flush() {
+	if w.status == 0 {
+		w.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *auditResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func NewProxy(config *ConfigManager, store *Store, router *ModelRouter, capy *CapyClient) *Proxy {
+	return &Proxy{config: config, store: store, router: router, capy: capy}
+}
+
+func (p *Proxy) HandleModels(w http.ResponseWriter, _ *http.Request, _ APIKey) {
+	models := p.router.Catalog()
+	data := make([]map[string]any, 0, len(models))
+	for _, model := range models {
+		if !model.Enabled || model.AccountCount == 0 || model.Unavailable != "" {
+			continue
+		}
+		data = append(data, map[string]any{
+			"id": model.Alias, "object": "model", "created": 0, "owned_by": "capy",
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
+}
+
+type capyRunError struct {
+	Status    int
+	Code      string
+	Message   string
+	Retryable bool
+}
+
+func (e *capyRunError) Error() string { return e.Message }
+
+type capyRunResult struct {
+	Content      string
+	Reasoning    string
+	Usage        tokenUsage
+	FinishReason string
+}
+
+type capyEmitter interface {
+	Reasoning(delta string) error
+	Content(delta string) error
+	Started() bool
+	WriteError(err *capyRunError) error
+	Finish(reason string, usage tokenUsage) error
+}
+
+type noopEmitter struct{}
+
+func (noopEmitter) Reasoning(string) error             { return nil }
+func (noopEmitter) Content(string) error               { return nil }
+func (noopEmitter) Started() bool                      { return false }
+func (noopEmitter) WriteError(*capyRunError) error     { return nil }
+func (noopEmitter) Finish(string, tokenUsage) error    { return nil }
+
+func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey) {
+	started := time.Now()
+	var firstTokenAt time.Time
+	markFirstToken := func() {
+		if firstTokenAt.IsZero() {
+			firstTokenAt = time.Now()
+		}
+	}
+	requestID := randomID("req")
+	w.Header().Set("X-Request-Id", requestID)
+	config := p.config.Snapshot()
+	debugEnabled := config.AuditDebugEnabled
+	captured := &auditResponseWriter{ResponseWriter: w, captureBody: debugEnabled}
+	w = captured
+	audit := UsageRecord{
+		ID: requestID, Timestamp: started.UTC(), Method: r.Method, Path: r.URL.Path, APIKeyID: key.ID,
+	}
+	if debugEnabled {
+		audit.RequestHeaders = auditHeaders(r.Header)
+	}
+	defer func() {
+		finished := time.Now()
+		audit.LatencyMS = finished.Sub(started).Milliseconds()
+		if audit.Streaming && !firstTokenAt.IsZero() {
+			audit.FirstTokenLatencyMS = firstTokenAt.Sub(started).Milliseconds()
+			audit.CompletionLatencyMS = finished.Sub(firstTokenAt).Milliseconds()
+		}
+		audit.Status = captured.status
+		if audit.Status == 0 {
+			audit.Status = http.StatusInternalServerError
+		}
+		failed := audit.Status >= http.StatusBadRequest
+		if (debugEnabled || failed) && len(audit.RequestHeaders) == 0 {
+			audit.RequestHeaders = auditHeaders(r.Header)
+		}
+		if captured.captureBody {
+			audit.ResponseBody = captured.body.String()
+		}
+		if (debugEnabled || failed) && len(audit.ResponseHeaders) == 0 {
+			audit.ResponseHeaders = auditHeaders(captured.Header())
+		}
+		p.record(audit)
+	}()
+
+	if r.URL.Path == "/v1/completions" || r.URL.Path == "/v1/embeddings" {
+		message := "Capy web API does not support this endpoint; use /v1/chat/completions or /v1/responses"
+		audit.Error = message
+		writeOpenAIError(w, http.StatusBadRequest, "unsupported_endpoint", message)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, 20<<20)
+	body, err := io.ReadAll(r.Body)
+	if debugEnabled {
+		audit.RequestBody = string(body)
+	}
+	if err != nil {
+		audit.Error = "request body is too large or unreadable"
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", audit.Error)
+		return
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		audit.Error = "request body must be a JSON object"
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", audit.Error)
+		return
+	}
+	var requestedModel string
+	if raw := payload["model"]; raw != nil {
+		_ = json.Unmarshal(raw, &requestedModel)
+	}
+	audit.Model = requestedModel
+	route, err := p.router.Resolve(requestedModel, key)
+	if err != nil {
+		status := http.StatusBadRequest
+		code := "model_not_found"
+		if strings.Contains(err.Error(), "no active account") {
+			status = http.StatusTooManyRequests
+			code = "insufficient_quota"
+		}
+		audit.Error = err.Error()
+		writeOpenAIError(w, status, code, audit.Error)
+		return
+	}
+	audit.UpstreamModel = route.Upstream
+	audit.AccountID = route.Account.ID
+
+	streaming := false
+	if raw := payload["stream"]; raw != nil {
+		_ = json.Unmarshal(raw, &streaming)
+	}
+	audit.Streaming = streaming
+
+	responsesCompat := r.URL.Path == "/v1/responses"
+	var compatContext *responsesCompatContext
+	chatPayload := payload
+	if responsesCompat {
+		converted, context, convertErr := responsesRequestToChat(payload)
+		if convertErr != nil {
+			audit.Error = convertErr.Error()
+			writeOpenAIError(w, http.StatusBadRequest, "unsupported_parameter", audit.Error)
+			return
+		}
+		compatContext = context
+		if err := json.Unmarshal(converted, &chatPayload); err != nil {
+			audit.Error = "could not decode converted request"
+			writeOpenAIError(w, http.StatusInternalServerError, "server_error", audit.Error)
+			return
+		}
+	}
+
+	systemPrompt := ""
+	if config.SystemPromptEnabled {
+		systemPrompt = strings.ReplaceAll(config.SystemPrompt, "{model}", route.Requested)
+	}
+	prompt, err := buildCapyPrompt(chatPayload["messages"], systemPrompt)
+	if err != nil {
+		audit.Error = err.Error()
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", audit.Error)
+		return
+	}
+	reasoningMode := resolveReasoningMode(route.Model, requestedReasoningEffort(chatPayload))
+	deviceID := p.capy.SelectDevice(route.Account, config.CapyDeviceID)
+
+	timeout := time.Duration(config.RequestTimeoutSecs) * time.Second
+	requestContext, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
+
+	jam, err := p.capy.CreateJam(requestContext, route.Account.ID, route.Account.OrgID, route.Model.ID, reasoningMode, prompt, deviceID)
+	if err != nil {
+		runErr := p.mapCapyError(err)
+		if capyCredentialsUnavailable(err) {
+			p.failAccount(route.Account.ID, runErr.Message, true)
+		}
+		audit.Error = runErr.Message
+		writeOpenAIError(w, runErr.Status, runErr.Code, runErr.Message)
+		return
+	}
+
+	var emitter capyEmitter = noopEmitter{}
+	var chatStream *chatStreamEmitter
+	var responsesStream *responsesStreamEmitter
+	if streaming {
+		if responsesCompat {
+			responsesStream = newResponsesStreamEmitter(w, route, compatContext)
+			emitter = responsesStream
+		} else {
+			chatStream = newChatStreamEmitter(w, requestID, route.Requested)
+			emitter = chatStream
+		}
+	}
+	if responsesCompat {
+		w.Header().Set(responsesFallbackHeader, "chat-completions")
+	}
+
+	result, runErr := p.runCapyJam(requestContext, route, jam.ID, emitter, markFirstToken)
+	if runErr != nil {
+		audit.Error = runErr.Message
+		if streaming && emitter.Started() {
+			_ = emitter.WriteError(runErr)
+			audit.InputTokens, audit.OutputTokens = result.Usage.Input, result.Usage.Output
+			audit.CachedTokens, audit.ReasoningTokens = result.Usage.Cached, result.Usage.Reasoning
+			return
+		}
+		writeOpenAIError(w, runErr.Status, runErr.Code, runErr.Message)
+		return
+	}
+	audit.InputTokens, audit.OutputTokens = result.Usage.Input, result.Usage.Output
+	audit.CachedTokens, audit.ReasoningTokens = result.Usage.Cached, result.Usage.Reasoning
+
+	if streaming {
+		if err := emitter.Finish(result.FinishReason, result.Usage); err != nil {
+			audit.Error = err.Error()
+		}
+		return
+	}
+	if responsesCompat {
+		chatBody := buildChatCompletion(requestID, route.Requested, result.Content, result.Reasoning, result.FinishReason, result.Usage)
+		converted, _, convertErr := chatResponseToResponses(chatBody, route.Requested, compatContext)
+		if convertErr != nil {
+			audit.Error = "could not convert Chat Completions response: " + convertErr.Error()
+			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", upstreamFailureMessage(http.StatusBadGateway, requestID))
+			return
+		}
+		w.Header().Del("Content-Length")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(converted)
+		return
+	}
+	chatBody := buildChatCompletion(requestID, route.Requested, result.Content, result.Reasoning, result.FinishReason, result.Usage)
+	w.Header().Del("Content-Length")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(chatBody)
+}
+
+func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func()) (capyRunResult, *capyRunError) {
+	result := capyRunResult{FinishReason: "stop"}
+	seen := map[string]bool{}
+	lastEventID := ""
+	startedAt := time.Now()
+	lastEventAt := startedAt
+	sawAssistant := false
+	finalSeen := false
+	consecutiveErrors := 0
+	pollInterval := 350 * time.Millisecond
+
+	for {
+		if ctx.Err() != nil {
+			p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy request timed out"}
+			}
+			return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+		}
+		page, err := p.capy.Events(ctx, route.Account.ID, route.Account.OrgID, jamID, lastEventID)
+		if err != nil {
+			if capyCredentialsUnavailable(err) {
+				p.failAccount(route.Account.ID, err.Error(), true)
+				return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
+			}
+			consecutiveErrors++
+			if consecutiveErrors >= 3 {
+				return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_error", Message: "Capy event stream failed: " + err.Error()}
+			}
+			if !sleepContext(ctx, pollInterval) {
+				continue
+			}
+			continue
+		}
+		consecutiveErrors = 0
+		items := append([]CapyEvent(nil), page.Items...)
+		sortCapyEvents(items)
+		for _, event := range items {
+			if event.ID != "" {
+				lastEventID = event.ID
+			}
+			if seen[event.ID] {
+				continue
+			}
+			seen[event.ID] = true
+			lastEventAt = time.Now()
+			switch event.Kind {
+			case "assistant":
+				sawAssistant = true
+				var assistant capyAssistantPayload
+				if json.Unmarshal(event.Payload, &assistant) != nil {
+					continue
+				}
+				if assistant.Usage != nil {
+					result.Usage.Input += assistant.Usage.InputTokens
+					result.Usage.Output += assistant.Usage.OutputTokens
+					result.Usage.Cached += assistant.Usage.CacheReadTokens
+					result.Usage.Reasoning += assistant.Usage.ReasoningTokens
+				}
+				for _, block := range assistant.Blocks {
+					switch block.Type {
+					case "thinking":
+						if block.Text != "" {
+							result.Reasoning += block.Text
+							if err := emitter.Reasoning(block.Text); err != nil {
+								p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
+								return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+							}
+							markFirstToken()
+						}
+					case "text":
+						if block.Text != "" {
+							result.Content += block.Text
+							if err := emitter.Content(block.Text); err != nil {
+								p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
+								return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+							}
+							markFirstToken()
+						}
+					case "tool_use":
+						switch block.ToolName {
+						case "message_user":
+							var args capyMessageUserArgs
+							if json.Unmarshal(block.Args, &args) == nil {
+								state := strings.ToLower(strings.TrimSpace(args.State))
+								if (state == "final" || state == "") && args.Text != "" {
+									if !contentAlreadyEmitted(result.Content, args.Text) {
+										result.Content += args.Text
+										if err := emitter.Content(args.Text); err != nil {
+											p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
+											return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+										}
+										markFirstToken()
+									}
+									finalSeen = true
+								}
+							}
+						case "end_turn":
+							finalSeen = true
+						}
+					}
+				}
+				if assistant.StopReason == "refusal" {
+					result.FinishReason = "content_filter"
+				}
+			case "error":
+				var payload capyErrorPayload
+				_ = json.Unmarshal(event.Payload, &payload)
+				code := strings.TrimSpace(payload.Code)
+				if code == "" {
+					code = "upstream_error"
+				}
+				message := strings.TrimSpace(payload.Message)
+				if message == "" {
+					message = "Capy returned an error"
+				}
+				return result, &capyRunError{Status: mapCapyErrorStatus(code), Code: capyErrorCode(code), Message: message, Retryable: payload.Retryable}
+			}
+			if finalSeen {
+				break
+			}
+		}
+		if finalSeen {
+			break
+		}
+		jam, jamErr := p.capy.Jam(ctx, route.Account.ID, route.Account.OrgID, jamID)
+		if jamErr == nil {
+			status := strings.ToLower(strings.TrimSpace(jam.Status))
+			runStatus := strings.ToLower(strings.TrimSpace(jam.RunStatus))
+			idle := status == "idle" || status == "failed" || runStatus == "idle" || runStatus == "failed"
+			if idle && (sawAssistant || time.Since(startedAt) > 5*time.Second) && time.Since(lastEventAt) > 1500*time.Millisecond {
+				if status == "failed" || runStatus == "failed" {
+					return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_error", Message: "Capy thread failed"}
+				}
+				if result.Content == "" && jam.Preview != nil && strings.TrimSpace(*jam.Preview) != "" {
+					result.Content = *jam.Preview
+					if err := emitter.Content(result.Content); err != nil {
+						return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+					}
+					markFirstToken()
+				}
+				break
+			}
+		}
+		if !sleepContext(ctx, pollInterval) {
+			continue
+		}
+	}
+	if result.Content == "" && result.Reasoning == "" {
+		result.FinishReason = "stop"
+	}
+	return result, nil
+}
+
+func contentAlreadyEmitted(existing, candidate string) bool {
+	existing = strings.TrimSpace(existing)
+	candidate = strings.TrimSpace(candidate)
+	if existing == "" || candidate == "" {
+		return false
+	}
+	return existing == candidate || strings.HasSuffix(existing, candidate)
+}
+
+func (p *Proxy) interruptJam(accountID, orgID, jamID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = p.capy.InterruptJam(ctx, accountID, orgID, jamID)
+}
+
+func sleepContext(ctx context.Context, duration time.Duration) bool {
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func sortCapyEvents(events []CapyEvent) {
+	for i := 1; i < len(events); i++ {
+		for j := i; j > 0; j-- {
+			left, right := events[j-1], events[j]
+			if left.CreatedAt.Before(right.CreatedAt) || (left.CreatedAt.Equal(right.CreatedAt) && left.ID <= right.ID) {
+				break
+			}
+			events[j-1], events[j] = events[j], events[j-1]
+		}
+	}
+}
+
+func (p *Proxy) mapCapyError(err error) *capyRunError {
+	if capyCredentialsUnavailable(err) {
+		return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
+	}
+	var apiError *capyAPIError
+	if errors.As(err, &apiError) {
+		status := http.StatusBadGateway
+		code := "upstream_error"
+		switch apiError.Status {
+		case http.StatusBadRequest, http.StatusUnprocessableEntity:
+			status = http.StatusBadRequest
+			code = "invalid_request_error"
+		case http.StatusUnauthorized, http.StatusForbidden:
+			status = http.StatusBadGateway
+			code = "upstream_auth_error"
+		case http.StatusTooManyRequests:
+			status = http.StatusTooManyRequests
+			code = "rate_limit_exceeded"
+		}
+		message := apiError.Message
+		if message == "" {
+			message = apiError.Error()
+		}
+		return &capyRunError{Status: status, Code: code, Message: message}
+	}
+	return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_error", Message: err.Error()}
+}
+
+func mapCapyErrorStatus(code string) int {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "insufficient_credits":
+		return http.StatusTooManyRequests
+	case "region_unsupported":
+		return http.StatusForbidden
+	case "modelselection.rejected", "model_not_found", "invalid_request":
+		return http.StatusBadRequest
+	case "unauthorized", "forbidden":
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+func capyErrorCode(code string) string {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "insufficient_credits":
+		return "insufficient_quota"
+	case "region_unsupported":
+		return "region_unsupported"
+	case "modelselection.rejected":
+		return "model_not_found"
+	case "":
+		return "upstream_error"
+	default:
+		return code
+	}
+}
+
+func (p *Proxy) failAccount(accountID, reason string, disable bool) {
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		if disable {
+			account.Enabled = false
+		}
+		account.Status = "error"
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark unavailable account %s: %v", accountID, err)
+	}
+}
+
+func (p *Proxy) record(record UsageRecord) {
+	if err := p.store.RecordUsage(record); err != nil {
+		log.Printf("record usage: %v", err)
+	}
+}
+
+func requestedReasoningEffort(payload map[string]json.RawMessage) string {
+	if raw := payload["reasoning_effort"]; raw != nil {
+		var effort string
+		if json.Unmarshal(raw, &effort) == nil {
+			return effort
+		}
+	}
+	if raw := payload["reasoning"]; raw != nil {
+		var reasoning struct {
+			Effort string `json:"effort"`
+		}
+		if json.Unmarshal(raw, &reasoning) == nil {
+			return reasoning.Effort
+		}
+	}
+	return ""
+}
+
+func resolveReasoningMode(model CapyModel, requested string) string {
+	if len(model.Efforts) == 0 {
+		return ""
+	}
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	if requested != "" {
+		for _, effort := range model.Efforts {
+			if strings.EqualFold(effort, requested) {
+				return effort
+			}
+		}
+		switch requested {
+		case "minimal":
+			if containsString(model.Efforts, "low") {
+				return "low"
+			}
+			if containsString(model.Efforts, "none") {
+				return "none"
+			}
+		case "xhigh":
+			if containsString(model.Efforts, "high") {
+				return "high"
+			}
+			if containsString(model.Efforts, "max") {
+				return "max"
+			}
+		case "persistent":
+			if containsString(model.Efforts, "max") {
+				return "max"
+			}
+		}
+	}
+	if model.DefaultEffort != "" {
+		return model.DefaultEffort
+	}
+	return model.Efforts[0]
+}
+
+type chatMessage struct {
+	Role      string          `json:"role"`
+	Content   json.RawMessage `json:"content"`
+	ToolCalls []struct {
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	} `json:"tool_calls"`
+}
+
+func buildCapyPrompt(rawMessages json.RawMessage, systemPrompt string) (string, error) {
+	if len(bytes.TrimSpace(rawMessages)) == 0 {
+		return "", errors.New("messages is required")
+	}
+	var messages []chatMessage
+	if err := json.Unmarshal(rawMessages, &messages); err != nil {
+		return "", errors.New("messages must be an array")
+	}
+	if len(messages) == 0 {
+		return "", errors.New("messages must contain at least one message")
+	}
+	systemParts := make([]string, 0, 2)
+	if strings.TrimSpace(systemPrompt) != "" {
+		systemParts = append(systemParts, strings.TrimSpace(systemPrompt))
+	}
+	conversation := make([]chatMessage, 0, len(messages))
+	for _, message := range messages {
+		role := strings.ToLower(strings.TrimSpace(message.Role))
+		text := chatMessageText(message.Content)
+		if role == "system" || role == "developer" {
+			if strings.TrimSpace(text) != "" {
+				systemParts = append(systemParts, strings.TrimSpace(text))
+			}
+			continue
+		}
+		if strings.TrimSpace(text) == "" && len(message.ToolCalls) == 0 {
+			continue
+		}
+		conversation = append(conversation, message)
+	}
+	if len(conversation) == 0 {
+		return "", errors.New("messages must contain at least one user message")
+	}
+	var builder strings.Builder
+	if len(systemParts) > 0 {
+		builder.WriteString("System instructions:\n")
+		builder.WriteString(strings.Join(systemParts, "\n\n"))
+		builder.WriteString("\n\n")
+	}
+	if len(conversation) == 1 && strings.EqualFold(conversation[0].Role, "user") {
+		builder.WriteString(chatMessageText(conversation[0].Content))
+		return strings.TrimSpace(builder.String()), nil
+	}
+	builder.WriteString("The following is a conversation transcript. Continue as the assistant and reply to the last user message.\n\n")
+	for _, message := range conversation {
+		role := strings.ToLower(strings.TrimSpace(message.Role))
+		label := "User"
+		switch role {
+		case "assistant":
+			label = "Assistant"
+		case "tool":
+			label = "Tool result"
+		case "system", "developer":
+			label = "System"
+		}
+		text := chatMessageText(message.Content)
+		if strings.TrimSpace(text) != "" {
+			builder.WriteString(label)
+			builder.WriteString(": ")
+			builder.WriteString(text)
+			builder.WriteString("\n\n")
+		}
+		if role == "assistant" && len(message.ToolCalls) > 0 {
+			for _, call := range message.ToolCalls {
+				name := strings.TrimSpace(call.Function.Name)
+				if name == "" {
+					continue
+				}
+				builder.WriteString("Assistant tool call: ")
+				builder.WriteString(name)
+				builder.WriteString("(")
+				builder.WriteString(strings.TrimSpace(call.Function.Arguments))
+				builder.WriteString(")\n\n")
+			}
+		}
+	}
+	return strings.TrimSpace(builder.String()), nil
+}
+
+func chatMessageText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(trimmed, &text) == nil {
+		return text
+	}
+	var parts []json.RawMessage
+	if json.Unmarshal(trimmed, &parts) != nil {
+		return ""
+	}
+	var builder strings.Builder
+	for _, part := range parts {
+		var plain string
+		if json.Unmarshal(part, &plain) == nil {
+			builder.WriteString(plain)
+			continue
+		}
+		var object struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			ImageURL *struct {
+				URL string `json:"url"`
+			} `json:"image_url"`
+		}
+		if json.Unmarshal(part, &object) != nil {
+			continue
+		}
+		switch object.Type {
+		case "text", "input_text", "output_text":
+			builder.WriteString(object.Text)
+		case "image_url", "input_image":
+			if object.ImageURL != nil && object.ImageURL.URL != "" {
+				builder.WriteString("[image: ")
+				builder.WriteString(object.ImageURL.URL)
+				builder.WriteString("]")
+			} else {
+				builder.WriteString("[image]")
+			}
+		case "input_audio":
+			builder.WriteString("[audio]")
+		case "file":
+			builder.WriteString("[file]")
+		default:
+			if object.Text != "" {
+				builder.WriteString(object.Text)
+			}
+		}
+	}
+	return builder.String()
+}
+
+func buildChatCompletion(id, model, content, reasoning, finishReason string, usage tokenUsage) []byte {
+	if finishReason == "" {
+		finishReason = "stop"
+	}
+	message := map[string]any{"role": "assistant", "content": content}
+	if reasoning != "" {
+		message["reasoning_content"] = reasoning
+	}
+	response := map[string]any{
+		"id":      "chatcmpl-" + id,
+		"object":  "chat.completion",
+		"created": time.Now().Unix(),
+		"model":   model,
+		"choices": []any{map[string]any{
+			"index": 0, "message": message, "finish_reason": finishReason,
+		}},
+		"usage": chatUsage(usage),
+	}
+	encoded, _ := json.Marshal(response)
+	return encoded
+}
+
+func chatUsage(usage tokenUsage) map[string]any {
+	return map[string]any{
+		"prompt_tokens":     usage.Input,
+		"completion_tokens": usage.Output,
+		"total_tokens":      usage.Input + usage.Output,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": usage.Cached,
+		},
+		"completion_tokens_details": map[string]any{
+			"reasoning_tokens": usage.Reasoning,
+		},
+	}
+}
+
+type chatStreamEmitter struct {
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	id           string
+	model        string
+	created      int64
+	started      bool
+	finishReason string
+}
+
+func newChatStreamEmitter(w http.ResponseWriter, id, model string) *chatStreamEmitter {
+	flusher, _ := w.(http.Flusher)
+	return &chatStreamEmitter{w: w, flusher: flusher, id: "chatcmpl-" + id, model: model, created: time.Now().Unix()}
+}
+
+func (e *chatStreamEmitter) Started() bool { return e.started }
+
+func (e *chatStreamEmitter) ensureStarted() error {
+	if e.started {
+		return nil
+	}
+	if e.flusher == nil {
+		return errors.New("streaming is not supported by this server")
+	}
+	e.w.Header().Set("Content-Type", "text/event-stream")
+	e.w.Header().Set("Cache-Control", "no-cache")
+	e.w.Header().Set("X-Accel-Buffering", "no")
+	e.w.Header().Del("Content-Length")
+	e.w.WriteHeader(http.StatusOK)
+	e.started = true
+	return e.writeChunk(map[string]any{"role": "assistant"}, nil)
+}
+
+func (e *chatStreamEmitter) writeChunk(delta map[string]any, finishReason any) error {
+	chunk := map[string]any{
+		"id": e.id, "object": "chat.completion.chunk", "created": e.created, "model": e.model,
+		"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finishReason}},
+	}
+	encoded, err := json.Marshal(chunk)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(e.w, "data: %s\n\n", encoded); err != nil {
+		return err
+	}
+	e.flusher.Flush()
+	return nil
+}
+
+func (e *chatStreamEmitter) Reasoning(delta string) error {
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
+	return e.writeChunk(map[string]any{"reasoning_content": delta}, nil)
+}
+
+func (e *chatStreamEmitter) Content(delta string) error {
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
+	return e.writeChunk(map[string]any{"content": delta}, nil)
+}
+
+func (e *chatStreamEmitter) Finish(reason string, usage tokenUsage) error {
+	if reason == "" {
+		reason = "stop"
+	}
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
+	if err := e.writeChunk(map[string]any{}, reason); err != nil {
+		return err
+	}
+	chunk := map[string]any{
+		"id": e.id, "object": "chat.completion.chunk", "created": e.created, "model": e.model,
+		"choices": []any{}, "usage": chatUsage(usage),
+	}
+	encoded, err := json.Marshal(chunk)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(e.w, "data: %s\n\n", encoded); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(e.w, "data: [DONE]\n\n"); err != nil {
+		return err
+	}
+	e.flusher.Flush()
+	return nil
+}
+
+func (e *chatStreamEmitter) WriteError(runErr *capyRunError) error {
+	if !e.started {
+		return nil
+	}
+	payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"message": runErr.Message, "type": runErr.Code, "param": nil, "code": runErr.Code,
+	}})
+	_, _ = fmt.Fprintf(e.w, "data: %s\n\n", payload)
+	_, _ = io.WriteString(e.w, "data: [DONE]\n\n")
+	if e.flusher != nil {
+		e.flusher.Flush()
+	}
+	return nil
+}
+
+type responsesStreamEmitter struct {
+	w            http.ResponseWriter
+	flusher      http.Flusher
+	state        *responsesStreamState
+	started      bool
+	finishReason string
+}
+
+func newResponsesStreamEmitter(w http.ResponseWriter, route ModelRoute, context *responsesCompatContext) *responsesStreamEmitter {
+	flusher, _ := w.(http.Flusher)
+	return &responsesStreamEmitter{
+		w: w, flusher: flusher,
+		state: &responsesStreamState{context: context, model: route.Requested, responseID: randomID("resp"), tools: map[int]*responsesStreamTool{}},
+	}
+}
+
+func (e *responsesStreamEmitter) Started() bool { return e.started }
+
+func (e *responsesStreamEmitter) ensureStarted() error {
+	if e.started {
+		return nil
+	}
+	if e.flusher == nil {
+		return errors.New("streaming is not supported by this server")
+	}
+	e.w.Header().Set("Content-Type", "text/event-stream")
+	e.w.Header().Set("Cache-Control", "no-cache")
+	e.w.Header().Set("X-Accel-Buffering", "no")
+	e.w.Header().Del("Content-Length")
+	e.w.WriteHeader(http.StatusOK)
+	e.started = true
+	return e.state.start(e.w, e.flusher)
+}
+
+func (e *responsesStreamEmitter) Reasoning(string) error { return nil }
+
+func (e *responsesStreamEmitter) Content(delta string) error {
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
+	return e.state.addText(e.w, e.flusher, delta)
+}
+
+func (e *responsesStreamEmitter) Finish(reason string, usage tokenUsage) error {
+	if err := e.ensureStarted(); err != nil {
+		return err
+	}
+	e.state.usage = usage
+	e.state.finishReason = reason
+	return e.state.finish(e.w, e.flusher)
+}
+
+func (e *responsesStreamEmitter) WriteError(runErr *capyRunError) error {
+	if !e.started {
+		return nil
+	}
+	responseID := e.state.responseID
+	if responseID == "" {
+		responseID = randomID("resp")
+	}
+	_ = e.state.event(e.w, e.flusher, "response.failed", map[string]any{
+		"response": map[string]any{
+			"id": responseID, "object": "response", "status": "failed",
+			"error": map[string]any{"code": runErr.Code, "message": runErr.Message},
+		},
+	})
+	return nil
+}
+
+func extractUsage(data []byte) tokenUsage {
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(data, &envelope) != nil {
+		return tokenUsage{}
+	}
+	if raw := envelope["usage"]; raw != nil {
+		return parseUsageObject(raw)
+	}
+	if raw := envelope["response"]; raw != nil {
+		var response map[string]json.RawMessage
+		if json.Unmarshal(raw, &response) == nil && response["usage"] != nil {
+			return parseUsageObject(response["usage"])
+		}
+	}
+	return tokenUsage{}
+}
+
+func parseUsageObject(raw json.RawMessage) tokenUsage {
+	var usage struct {
+		PromptTokens     int64 `json:"prompt_tokens"`
+		CompletionTokens int64 `json:"completion_tokens"`
+		InputTokens      int64 `json:"input_tokens"`
+		OutputTokens     int64 `json:"output_tokens"`
+		PromptDetails    struct {
+			CachedTokens int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		InputDetails struct {
+			CachedTokens int64 `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
+		CompletionDetails struct {
+			ReasoningTokens int64 `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+		OutputDetails struct {
+			ReasoningTokens int64 `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
+	}
+	if json.Unmarshal(raw, &usage) != nil {
+		return tokenUsage{}
+	}
+	input := usage.PromptTokens
+	if input == 0 {
+		input = usage.InputTokens
+	}
+	output := usage.CompletionTokens
+	if output == 0 {
+		output = usage.OutputTokens
+	}
+	cached := usage.PromptDetails.CachedTokens
+	if cached == 0 {
+		cached = usage.InputDetails.CachedTokens
+	}
+	reasoning := usage.CompletionDetails.ReasoningTokens
+	if reasoning == 0 {
+		reasoning = usage.OutputDetails.ReasoningTokens
+	}
+	return tokenUsage{Input: input, Output: output, Cached: cached, Reasoning: reasoning}
+}
+
+func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]any{"error": map[string]any{
+		"message": message, "type": code, "param": nil, "code": code,
+	}})
+}
+
+func upstreamFailureMessage(status int, requestID string) string {
+	return fmt.Sprintf("status_code=%d,upstream request failed. request_id=%s", status, requestID)
+}
+
+func auditHeaders(headers http.Header) map[string][]string {
+	if len(headers) == 0 {
+		return nil
+	}
+	sanitized := make(map[string][]string, len(headers))
+	for name, values := range headers {
+		canonical := http.CanonicalHeaderKey(name)
+		if canonical == "" {
+			continue
+		}
+		if isSensitiveAuditHeader(canonical) {
+			sanitized[canonical] = []string{"[REDACTED]"}
+			continue
+		}
+		sanitized[canonical] = append([]string(nil), values...)
+	}
+	return sanitized
+}
+
+func isSensitiveAuditHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if lower == "authorization" || lower == "proxy-authorization" || lower == "cookie" || lower == "set-cookie" {
+		return true
+	}
+	return strings.Contains(lower, "api-key") || strings.Contains(lower, "apikey") ||
+		strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "credential") || strings.Contains(lower, "password") ||
+		strings.Contains(lower, "access-key") || strings.Contains(lower, "auth-key") ||
+		strings.Contains(lower, "private-key") || strings.Contains(lower, "signature") ||
+		strings.HasSuffix(lower, "-sig")
+}
