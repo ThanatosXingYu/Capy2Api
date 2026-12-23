@@ -1,0 +1,569 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { AlertCircle, Download, Eye, FileWarning, Pause, Pencil, Play, Plus, RefreshCw, Search, Trash2, Upload, Users } from 'lucide-react';
+import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Pagination, Skeleton, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow, Textarea, Tooltip, useDisclosure } from '@heroui/react';
+import { EmptyState, PageShell } from '../components/PageShell';
+import { useToast } from '../components/Toast';
+import { apiFetch, type Account, type AccountCredentialImportResponse, errorMessage, formatCredits, formatDateTime, formatTokens, jsonRequest } from '../api';
+
+const statusMeta = {
+  active: { label: '运行中', color: 'success' as const },
+  paused: { label: '已暂停', color: 'warning' as const },
+  error: { label: '异常', color: 'danger' as const },
+  syncing: { label: '同步中', color: 'primary' as const },
+};
+
+function normalizeAccount(account: Account): Account {
+  return {
+    ...account,
+    models: Array.isArray(account.models) ? account.models : [],
+    devices: Array.isArray(account.devices) ? account.devices : [],
+  };
+}
+
+function connectedDevices(account: Account) {
+  return (account.devices || []).filter((device) => device.connected);
+}
+
+function balanceLabel(account: Account) {
+  const balance = account.billing?.balance;
+  if (!balance) return { primary: '未同步', secondary: '—' };
+  if (balance.unlimited) return { primary: '无限额度', secondary: 'Unlimited' };
+  const plan = account.billing?.plans?.find((item) => item.status === 'active') || account.billing?.plans?.[0];
+  return {
+    primary: `${formatCredits(balance.remaining_credits)} credits`,
+    secondary: plan ? plan.name : `已用 ${formatCredits(balance.used_credits)}`,
+  };
+}
+
+export default function AccountsPage() {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [query, setQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<Account['status'] | ''>('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState('');
+  const importInput = useRef<HTMLInputElement>(null);
+  const [deleting, setDeleting] = useState<Account | null>(null);
+  const [editing, setEditing] = useState<Account | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [detailAccount, setDetailAccount] = useState<Account | null>(null);
+  const [loginName, setLoginName] = useState('');
+  const [loginNote, setLoginNote] = useState('');
+  const [loginCookie, setLoginCookie] = useState('');
+  const [loginSessionID, setLoginSessionID] = useState('');
+  const loginModal = useDisclosure();
+  const deleteModal = useDisclosure();
+  const deleteErrorsModal = useDisclosure();
+  const editModal = useDisclosure();
+  const detailModal = useDisclosure();
+  const { showToast } = useToast();
+
+  const load = useCallback(async () => {
+    try {
+      const response = await apiFetch<{ data: Account[] }>('/api/accounts');
+      setAccounts((response.data || []).map(normalizeAccount));
+      setError('');
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : '无法加载账号');
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const filtered = useMemo(() => {
+    const normalized = query.trim().toLowerCase();
+    return accounts.filter((account) => {
+      const matchesQuery = !normalized
+        || account.name.toLowerCase().includes(normalized)
+        || (account.user.email || '').toLowerCase().includes(normalized)
+        || (account.user.username || '').toLowerCase().includes(normalized)
+        || account.id.includes(normalized)
+        || (account.org_id || '').toLowerCase().includes(normalized)
+        || (account.note || '').toLowerCase().includes(normalized);
+      return matchesQuery && (!statusFilter || account.status === statusFilter);
+    });
+  }, [accounts, query, statusFilter]);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const paginated = useMemo(() => filtered.slice((page - 1) * pageSize, page * pageSize), [filtered, page, pageSize]);
+
+  useEffect(() => {
+    setPage((current) => Math.min(current, totalPages));
+  }, [totalPages]);
+
+  const openLoginImport = () => {
+    setLoginName('');
+    setLoginNote('');
+    setLoginCookie('');
+    setLoginSessionID('');
+    loginModal.onOpen();
+  };
+
+  const importLogin = async () => {
+    const cookie = loginCookie.trim();
+    if (!cookie) {
+      showToast('error', '无法导入登录态', '请填写 Capy 的 __client cookie');
+      return;
+    }
+    setBusy('import-login');
+    try {
+      const account = await apiFetch<Account>('/api/accounts/login-import', jsonRequest('POST', {
+        name: loginName.trim(),
+        note: loginNote.trim(),
+        cookie,
+        session_id: loginSessionID.trim(),
+      }));
+      loginModal.onClose();
+      await load();
+      if (account.status === 'error') {
+        showToast('error', '登录态已保存但同步失败', account.last_error || '请稍后点击同步重试');
+      } else {
+        showToast('success', '登录态导入成功', `“${account.name}”已同步组织、设备与模型`);
+      }
+    } catch (requestError) {
+      showToast('error', '导入登录态失败', errorMessage(requestError, '请检查 __client cookie 是否有效'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const syncAccount = async (account: Account) => {
+    setBusy(`sync:${account.id}`);
+    try {
+      await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
+      await load();
+      showToast('success', '同步成功', `“${account.name}”设备、额度与模型已更新`);
+    } catch (requestError) {
+      await load();
+      showToast('error', '同步失败', `“${account.name}”：${errorMessage(requestError, '未知错误')}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const openEdit = (account: Account) => {
+    setEditing(account);
+    setEditName(account.name);
+    setEditNote(account.note || '');
+    editModal.onOpen();
+  };
+
+  const saveAccount = async () => {
+    if (!editing) return;
+    const name = editName.trim();
+    if (!name) {
+      showToast('error', '无法保存账号', '账号名称不能为空');
+      return;
+    }
+    setBusy(`edit:${editing.id}`);
+    try {
+      await apiFetch(`/api/accounts/${editing.id}`, jsonRequest('PATCH', { name, note: editNote.trim() }));
+      editModal.onClose();
+      setEditing(null);
+      await load();
+      showToast('success', '账号已更新', `“${name}”的账号信息已保存`);
+    } catch (requestError) {
+      showToast('error', '保存账号失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const exportCredentials = async (account?: Account) => {
+    const exportBusyKey = account ? `export:${account.id}` : 'export';
+    setBusy(exportBusyKey);
+    try {
+      const exportPath = account ? `/api/accounts/${encodeURIComponent(account.id)}/export` : '/api/accounts/export';
+      const response = await fetch(exportPath, { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+      if (!response.ok) {
+        let message = `导出失败 (${response.status})`;
+        try {
+          const body = await response.json() as { error?: string; message?: string };
+          message = body.error || body.message || message;
+        } catch {
+          // Keep the status-based fallback.
+        }
+        if (response.status === 401) window.dispatchEvent(new Event('capy2api:unauthorized'));
+        throw new Error(message);
+      }
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = account ? `capy2api-credentials-${account.id}-v2.json` : 'capy2api-credentials-v2.json';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      showToast('success', '导出成功', account ? `“${account.name}”的登录态已下载，请妥善保管文件` : `${accounts.length} 个账号登录态已下载，请妥善保管文件`);
+    } catch (requestError) {
+      showToast('error', '导出失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const importCredentials = async (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+    if (files.length === 0) return;
+    const maxBundleSize = 4 * 1024 * 1024;
+    const totalSize = files.reduce((size, file) => size + file.size, 0);
+    if (totalSize > maxBundleSize) {
+      showToast('error', '导入失败', '所选凭据文件合计不能超过 4 MB');
+      return;
+    }
+    setBusy('import');
+    try {
+      const bundles = await Promise.all(files.map(async (file) => {
+        let payload: unknown;
+        try {
+          payload = JSON.parse(await file.text());
+        } catch {
+          throw new Error(`“${file.name}”不是有效的 JSON`);
+        }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw new Error(`“${file.name}”不是有效的凭据包`);
+        }
+        const bundle = payload as { version?: unknown; accounts?: unknown };
+        if (bundle.version !== 2 || !Array.isArray(bundle.accounts)) {
+          throw new Error(`“${file.name}”不是受支持的 v2 凭据包`);
+        }
+        return bundle;
+      }));
+      const accountsToImport = bundles.flatMap((bundle) => bundle.accounts || []);
+      if (accountsToImport.length === 0) {
+        throw new Error('所选凭据包不包含账号');
+      }
+      const payload = { version: 2, exported_at: new Date().toISOString(), accounts: accountsToImport };
+      if (new TextEncoder().encode(JSON.stringify(payload)).length > maxBundleSize) {
+        throw new Error('合并后的凭据包不能超过 4 MB');
+      }
+      const result = await apiFetch<AccountCredentialImportResponse>('/api/accounts/import', jsonRequest('POST', payload));
+      await load();
+      if (result.errors?.length) {
+        showToast('error', '导入部分完成', `${result.imported} 个账号成功，${result.errors.length} 个账号失败；请检查文件后重试`);
+      } else {
+        showToast('success', '导入成功', `${result.imported} 个账号登录态已保存并同步`);
+      }
+    } catch (requestError) {
+      showToast('error', '导入失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const runBatchSync = async () => {
+    if (accounts.length === 0) return;
+    setBusy('sync:all');
+    try {
+      const results = await Promise.allSettled(accounts.map((account) => apiFetch(
+        `/api/accounts/${account.id}/sync`,
+        jsonRequest('POST'),
+      )));
+      const failures = results.flatMap((result, index) => result.status === 'rejected' ? [{ account: accounts[index], reason: result.reason }] : []);
+      await load();
+      if (failures.length === 0) {
+        showToast('success', '一键同步完成', `${accounts.length} 个账号已全部同步成功`);
+        return;
+      }
+      const failedNames = failures.slice(0, 3).map(({ account }) => `“${account.name}”`).join('、');
+      const remaining = failures.length > 3 ? `等 ${failures.length} 个账号` : '';
+      const firstError = errorMessage(failures[0].reason, '未知错误');
+      showToast('error', '一键同步部分失败', `${accounts.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const toggleAccount = async (account: Account) => {
+    setBusy(`toggle:${account.id}`);
+    try {
+      await apiFetch(`/api/accounts/${account.id}`, jsonRequest('PATCH', { enabled: !account.enabled }));
+      await load();
+      showToast('success', account.enabled ? '账号已暂停' : '账号已恢复', `“${account.name}”调度状态已更新`);
+    } catch (requestError) {
+      showToast('error', account.enabled ? '暂停账号失败' : '恢复账号失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const removeAccount = async () => {
+    if (!deleting) return;
+    const accountName = deleting.name;
+    setBusy(`delete:${deleting.id}`);
+    try {
+      await apiFetch(`/api/accounts/${deleting.id}`, { method: 'DELETE' });
+      deleteModal.onClose();
+      setDeleting(null);
+      await load();
+      showToast('success', '账号已删除', `“${accountName}”已从路由中移除`);
+    } catch (requestError) {
+      showToast('error', '删除账号失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const removeErrorAccounts = async () => {
+    setBusy('delete:errors');
+    try {
+      const result = await apiFetch<{ deleted: number }>('/api/accounts/errors', { method: 'DELETE' });
+      deleteErrorsModal.onClose();
+      await load();
+      showToast('success', '异常账号已删除', `已删除 ${result.deleted} 个异常账号`);
+    } catch (requestError) {
+      showToast('error', '删除异常账号失败', errorMessage(requestError, '请稍后重试'));
+    } finally {
+      setBusy('');
+    }
+  };
+
+  const openDetail = (account: Account) => {
+    setDetailAccount(account);
+    detailModal.onOpen();
+  };
+
+  const activeCount = accounts.filter((account) => account.enabled && account.status === 'active').length;
+  const errorCount = accounts.filter((account) => account.status === 'error').length;
+  const deviceCount = accounts.reduce((sum, account) => sum + connectedDevices(account).length, 0);
+  const modelCount = new Set(accounts.flatMap((account) => account.models.map((model) => model.id))).size;
+  const batchBusy = busy === 'sync:all' || busy === 'delete:errors';
+
+  return (
+    <PageShell title="账号管理" description="Capy 网页版登录态、设备配对与模型同步" action={{ label: '导入登录态', icon: Plus, onPress: openLoginImport }}>
+      {error ? <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700" role="alert"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</div> : null}
+
+      <section className="flex flex-col gap-4 rounded-lg border border-amber-200 bg-amber-50/70 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex items-start gap-3"><FileWarning className="mt-0.5 shrink-0 text-amber-600" size={18} /><div><p className="text-sm font-medium text-amber-900">手动导入登录态</p><p className="mt-1 text-xs leading-5 text-amber-800">在浏览器登录 capy.ai 后，从开发者工具复制名为 <code className="rounded bg-amber-100 px-1 font-mono">__client</code> 的 Cookie 即可导入。执行任务前需用同一账号登录 Capy 客户端并配对本地设备；导出文件包含登录态，请像密码一样保管。</p></div></div>
+        <div className="flex shrink-0 flex-wrap gap-2">
+          <input ref={importInput} accept=".json,application/json" aria-label="选择凭据文件" className="hidden" multiple type="file" onChange={(event) => void importCredentials(event)} />
+          <Button isDisabled={Boolean(busy) || loading} isLoading={busy === 'export'} radius="sm" size="sm" startContent={busy === 'export' ? null : <Download size={15} />} variant="bordered" onPress={() => void exportCredentials()}>导出凭据</Button>
+          <Button color="primary" isDisabled={Boolean(busy) || loading} isLoading={busy === 'import'} radius="sm" size="sm" startContent={busy === 'import' ? null : <Upload size={15} />} onPress={() => importInput.current?.click()}>导入凭据（可多选）</Button>
+        </div>
+      </section>
+
+      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已连接账号</p><p className="mt-1 text-xl font-semibold text-zinc-900">{accounts.length}</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">当前可调度</p><p className="mt-1 text-xl font-semibold text-emerald-600">{activeCount}</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已配对在线设备</p><p className="mt-1 text-xl font-semibold text-blue-600">{deviceCount}</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">可用模型</p><p className="mt-1 text-xl font-semibold text-zinc-900">{modelCount}</p></div>
+      </section>
+
+      <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">
+        <div className="flex flex-col gap-3 border-b border-zinc-100 p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <Input aria-label="搜索账号" className="w-full sm:w-80" classNames={{ inputWrapper: 'h-10 rounded-md border border-zinc-200 bg-white shadow-none' }} placeholder="搜索名称、邮箱、备注、组织或账号 ID" radius="sm" startContent={<Search size={16} className="text-zinc-400" />} value={query} variant="bordered" onValueChange={(value) => { setQuery(value); setPage(1); }} />
+            <select aria-label="筛选账号状态" className="h-10 min-w-32 rounded-md border border-zinc-200 bg-white px-3 text-sm text-zinc-700 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20" value={statusFilter} onChange={(event) => { setStatusFilter(event.target.value as Account['status'] | ''); setPage(1); }}>
+              <option value="">全部状态</option>
+              <option value="active">运行中</option>
+              <option value="paused">已暂停</option>
+              <option value="error">异常</option>
+              <option value="syncing">同步中</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-2 sm:flex">
+            <Button className="col-span-2 sm:col-auto" color="danger" isDisabled={loading || errorCount === 0 || (Boolean(busy) && busy !== 'delete:errors')} isLoading={busy === 'delete:errors'} radius="sm" startContent={busy === 'delete:errors' ? null : <Trash2 size={16} />} variant="flat" onPress={deleteErrorsModal.onOpen}>一键删除异常账号{errorCount > 0 ? ` (${errorCount})` : ''}</Button>
+            <Button className="col-span-2 sm:col-auto" isDisabled={loading || accounts.length === 0 || (Boolean(busy) && busy !== 'sync:all')} isLoading={busy === 'sync:all'} radius="sm" startContent={busy === 'sync:all' ? null : <RefreshCw size={16} />} variant="bordered" onPress={() => void runBatchSync()}>一键同步全部账号</Button>
+          </div>
+        </div>
+        {loading ? <div className="space-y-3 p-5">{Array.from({ length: 4 }).map((_, index) => <Skeleton key={index} className="h-14 w-full rounded-md" />)}</div> : (
+          <div className="overflow-x-auto">
+            <Table aria-label="Capy 账号列表" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-4 text-sm' }}>
+              <TableHeader>
+                <TableColumn>账号</TableColumn>
+                <TableColumn>组织与设备</TableColumn>
+                <TableColumn>额度</TableColumn>
+                <TableColumn>模型</TableColumn>
+                <TableColumn>代理用量</TableColumn>
+                <TableColumn>最近同步</TableColumn>
+                <TableColumn>状态</TableColumn>
+                <TableColumn align="end">操作</TableColumn>
+              </TableHeader>
+              <TableBody items={paginated} emptyContent={<EmptyState icon={Users} title={accounts.length === 0 ? '尚未导入账号' : '没有匹配账号'} description={accounts.length === 0 ? '点击“导入登录态”并粘贴 Capy 的 __client cookie' : '请调整搜索条件或账号状态筛选'} />}>
+                {(account) => {
+                  const status = statusMeta[account.status] || statusMeta.error;
+                  const balance = balanceLabel(account);
+                  const devices = connectedDevices(account);
+                  return (
+                    <TableRow key={account.id}>
+                      <TableCell>
+                        <div className="flex min-w-52 items-center gap-3">
+                          {account.user.avatar_url ? <img alt="" className="h-8 w-8 rounded-full bg-zinc-100 object-cover" src={account.user.avatar_url} /> : <span className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-100 text-xs font-semibold text-zinc-600">{account.name.slice(0, 2).toUpperCase()}</span>}
+                          <div className="min-w-0">
+                            <p className="font-medium text-zinc-900">{account.name}</p>
+                            <p className="mt-0.5 text-xs text-zinc-400">{account.user.email || account.user.username || account.id}</p>
+                            {account.note ? <p className="mt-1 max-w-64 truncate text-xs text-zinc-500" title={account.note}>{account.note}</p> : null}
+                          </div>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="min-w-40">
+                          <p className="truncate font-mono text-xs text-zinc-600" title={account.org_id}>{account.org_id || '未同步组织'}</p>
+                          <p className="mt-1 text-xs text-zinc-400">{devices.length > 0 ? `${devices.length} 台在线 · ${devices[0].name}` : '无在线设备'}</p>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="min-w-32">
+                          <p className="font-medium text-zinc-800">{balance.primary}</p>
+                          <p className="mt-0.5 text-xs text-zinc-400">{balance.secondary}</p>
+                        </div>
+                      </TableCell>
+                      <TableCell><span className="font-medium text-zinc-700">{account.models.length}</span></TableCell>
+                      <TableCell>
+                        <div>
+                          <p className="font-medium text-zinc-800">{formatTokens(account.input_tokens + account.output_tokens)}</p>
+                          <p className="mt-0.5 text-xs text-zinc-400">{account.request_count.toLocaleString()} 次请求</p>
+                        </div>
+                      </TableCell>
+                      <TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(account.last_sync_at)}</span></TableCell>
+                      <TableCell><Tooltip content={account.last_error || status.label}><Chip color={status.color} radius="sm" size="sm" variant="flat">{status.label}</Chip></Tooltip></TableCell>
+                      <TableCell>
+                        <div className="flex min-w-56 justify-end gap-1">
+                          <Tooltip content="查看详情"><Button isIconOnly aria-label="查看账号详情" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => openDetail(account)}><Eye size={16} /></Button></Tooltip>
+                          <Tooltip content="编辑账号"><Button isIconOnly aria-label="编辑账号" isDisabled={batchBusy} isLoading={busy === `edit:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => openEdit(account)}><Pencil size={16} /></Button></Tooltip>
+                          <Tooltip content="同步设备、额度与模型"><Button isIconOnly aria-label="同步账号" isDisabled={batchBusy} isLoading={busy === `sync:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void syncAccount(account)}><RefreshCw size={16} /></Button></Tooltip>
+                          <Tooltip content={account.enabled ? '暂停调度' : '恢复调度'}><Button isIconOnly aria-label={account.enabled ? '暂停账号' : '恢复账号'} isDisabled={batchBusy} isLoading={busy === `toggle:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void toggleAccount(account)}>{account.enabled ? <Pause size={16} /> : <Play size={16} />}</Button></Tooltip>
+                          <Tooltip content="导出此账号凭据"><Button isIconOnly aria-label="导出此账号凭据" isDisabled={Boolean(busy)} isLoading={busy === `export:${account.id}`} radius="sm" size="sm" variant="light" onPress={() => void exportCredentials(account)}><Download size={16} /></Button></Tooltip>
+                          <Tooltip color="danger" content="删除账号"><Button isIconOnly aria-label="删除账号" color="danger" isDisabled={batchBusy} radius="sm" size="sm" variant="light" onPress={() => { setDeleting(account); deleteModal.onOpen(); }}><Trash2 size={16} /></Button></Tooltip>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                }}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+        <div className="flex min-h-16 flex-col items-center justify-between gap-3 border-t border-zinc-100 px-4 py-3 text-xs text-zinc-500 sm:flex-row">
+          <div className="flex items-center gap-3"><span>共 {filtered.length} 个账号 · 第 {filtered.length ? page : 0} / {filtered.length ? totalPages : 0} 页</span><label className="flex items-center gap-2"><span>每页</span><select aria-label="每页显示账号数量" className="h-8 rounded-md border border-zinc-200 bg-white px-2 text-xs text-zinc-700 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20" value={pageSize} onChange={(event) => { setPageSize(Number(event.target.value)); setPage(1); }}><option value={10}>10</option><option value={20}>20</option><option value={50}>50</option><option value={100}>100</option></select><span>项</span></label></div>
+          <Pagination aria-label="账号列表分页" isCompact showControls page={page} total={totalPages} onChange={setPage} />
+        </div>
+      </section>
+
+      <Modal isOpen={loginModal.isOpen} radius="sm" size="lg" onOpenChange={loginModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>导入 Capy 登录态</ModalHeader>
+          <ModalBody>
+            <div className="space-y-4">
+              <div className="rounded-md border border-blue-200 bg-blue-50 p-4 text-xs leading-5 text-blue-800">
+                <p className="font-medium">如何获取 __client cookie</p>
+                <ol className="mt-2 list-decimal space-y-1 pl-4">
+                  <li>在浏览器打开 <a className="underline" href="https://capy.ai/new" rel="noreferrer" target="_blank">https://capy.ai/new</a> 并完成登录。</li>
+                  <li>打开开发者工具 → Application（应用）→ Cookies → https://capy.ai。</li>
+                  <li>找到名为 <code className="rounded bg-blue-100 px-1 font-mono">__client</code> 的 Cookie，复制其完整值并粘贴到下方。</li>
+                  <li>如需在网页版执行任务，请用同一账号登录 Capy 客户端并配对本地设备。</li>
+                </ol>
+              </div>
+              <Input label="账号名称（可选）" labelPlacement="outside" placeholder="留空则使用 Capy 账号名称" radius="sm" value={loginName} onValueChange={setLoginName} />
+              <Textarea isRequired label="__client cookie" labelPlacement="outside" minRows={4} placeholder="粘贴 __client 的完整值" radius="sm" value={loginCookie} onValueChange={setLoginCookie} />
+              <Input label="Session ID（可选）" labelPlacement="outside" placeholder="留空则自动选择活跃会话" radius="sm" value={loginSessionID} onValueChange={setLoginSessionID} />
+              <Textarea label="备注（可选）" labelPlacement="outside" minRows={2} placeholder="添加账号用途、归属等备注" radius="sm" value={loginNote} onValueChange={setLoginNote} />
+            </div>
+          </ModalBody>
+          <ModalFooter>
+            <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="primary" isLoading={busy === 'import-login'} radius="sm" onPress={() => void importLogin()}>验证并导入</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={editModal.isOpen} radius="sm" size="lg" onOpenChange={editModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>编辑账号</ModalHeader>
+          <ModalBody>
+            <div className="space-y-5">
+              <Input isRequired label="账号名称" labelPlacement="outside" radius="sm" value={editName} onValueChange={setEditName} />
+              <Textarea label="备注" labelPlacement="outside" minRows={3} placeholder="添加账号用途、归属等备注" radius="sm" value={editNote} onValueChange={setEditNote} />
+            </div>
+          </ModalBody>
+          <ModalFooter>
+            <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="primary" isLoading={busy === `edit:${editing?.id}`} radius="sm" onPress={() => void saveAccount()}>保存</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={detailModal.isOpen} radius="sm" scrollBehavior="inside" size="4xl" onOpenChange={detailModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>{detailAccount ? `“${detailAccount.name}”详情` : '账号详情'}</ModalHeader>
+          <ModalBody>
+            {detailAccount ? (
+              <div className="space-y-6">
+                <dl className="grid gap-4 border-b border-zinc-100 pb-5 sm:grid-cols-3">
+                  <div><dt className="text-xs text-zinc-400">邮箱</dt><dd className="mt-1 break-all text-sm font-medium text-zinc-800">{detailAccount.user.email || '—'}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">Capy 用户 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.user.id || '—'}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">组织 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.org_id || '—'}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">剩余额度</dt><dd className="mt-1 text-sm font-medium text-zinc-800">{balanceLabel(detailAccount).primary}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">最近同步</dt><dd className="mt-1 text-sm text-zinc-600">{formatDateTime(detailAccount.last_sync_at)}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">最近错误</dt><dd className="mt-1 break-words text-sm text-zinc-600">{detailAccount.last_error || '—'}</dd></div>
+                </dl>
+                <section>
+                  <h3 className="mb-3 text-sm font-semibold text-zinc-900">已配对设备</h3>
+                  {detailAccount.devices.length > 0 ? (
+                    <div className="overflow-hidden rounded-md border border-zinc-200">
+                      <Table aria-label="已配对设备" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-3 text-sm' }}>
+                        <TableHeader><TableColumn>名称</TableColumn><TableColumn>设备 ID</TableColumn><TableColumn>系统</TableColumn><TableColumn>状态</TableColumn><TableColumn>最近连接</TableColumn></TableHeader>
+                        <TableBody items={detailAccount.devices}>
+                          {(device) => (
+                            <TableRow key={device.id}>
+                              <TableCell><span className="font-medium text-zinc-800">{device.name || '未命名设备'}</span></TableCell>
+                              <TableCell><code className="font-mono text-xs text-zinc-600">{device.id}</code></TableCell>
+                              <TableCell><span className="text-xs text-zinc-500">{[device.os, device.arch].filter(Boolean).join(' / ') || '—'}</span></TableCell>
+                              <TableCell><Chip color={device.connected ? 'success' : 'default'} radius="sm" size="sm" variant="flat">{device.connected ? '在线' : '离线'}</Chip></TableCell>
+                              <TableCell><span className="whitespace-nowrap text-xs text-zinc-500">{formatDateTime(device.last_connected_at)}</span></TableCell>
+                            </TableRow>
+                          )}
+                        </TableBody>
+                      </Table>
+                    </div>
+                  ) : <p className="text-sm text-zinc-500">尚未同步到设备。请登录 Capy 客户端并配对设备后点击同步。</p>}
+                </section>
+                <section>
+                  <h3 className="mb-3 text-sm font-semibold text-zinc-900">可用模型（{detailAccount.models.length}）</h3>
+                  {detailAccount.models.length > 0 ? (
+                    <div className="flex max-h-72 flex-wrap gap-2 overflow-auto rounded-md border border-zinc-200 p-3">
+                      {detailAccount.models.map((model) => (
+                        <Chip key={model.id} color={model.unavailable ? 'default' : model.ads ? 'success' : 'primary'} radius="sm" size="sm" variant="flat">
+                          {model.name || model.id}{model.ads ? ' · Ads' : ''}{model.unavailable ? ` · ${model.unavailable}` : ''}
+                        </Chip>
+                      ))}
+                    </div>
+                  ) : <p className="text-sm text-zinc-500">暂无模型数据。</p>}
+                </section>
+              </div>
+            ) : null}
+          </ModalBody>
+          <ModalFooter><Button radius="sm" variant="light" onPress={onClose}>关闭</Button></ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={deleteModal.isOpen} radius="sm" size="sm" onOpenChange={deleteModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>删除账号</ModalHeader>
+          <ModalBody><p className="text-sm leading-6 text-zinc-600">删除“{deleting?.name}”后，其 Capy 登录态和模型路由将立即移除。</p></ModalBody>
+          <ModalFooter>
+            <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="danger" isLoading={busy === `delete:${deleting?.id}`} radius="sm" onPress={() => void removeAccount()}>确认删除</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+
+      <Modal isOpen={deleteErrorsModal.isOpen} radius="sm" size="sm" onOpenChange={deleteErrorsModal.onOpenChange}>
+        <ModalContent>{(onClose) => <>
+          <ModalHeader>删除异常账号</ModalHeader>
+          <ModalBody><p className="text-sm leading-6 text-zinc-600">将永久删除当前 {errorCount} 个异常账号，包括其 Capy 登录态和模型路由。此操作不可撤销。</p></ModalBody>
+          <ModalFooter>
+            <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
+            <Button color="danger" isLoading={busy === 'delete:errors'} radius="sm" onPress={() => void removeErrorAccounts()}>确认全部删除</Button>
+          </ModalFooter>
+        </>}</ModalContent>
+      </Modal>
+    </PageShell>
+  );
+}
