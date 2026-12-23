@@ -138,7 +138,49 @@ go run .
 
 ## Docker
 
-Compose 配置会基于当前仓库在本地构建镜像，无需拉取已发布的镜像。
+### 一键部署（Docker Hub 镜像）
+
+已发布镜像：`thanatosxingyu/capy2api:latest`（网关）和 `thanatosxingyu/capy2api-device:latest`（设备容器）。以下命令会自动拉取两个镜像、为设备镜像打上默认标签，并启动网关容器：
+
+```bash
+docker pull thanatosxingyu/capy2api:latest && \
+docker pull thanatosxingyu/capy2api-device:latest && \
+docker tag thanatosxingyu/capy2api-device:latest capy2api-device:latest && \
+docker run -d \
+  --name capy2api \
+  --restart unless-stopped \
+  --pull always \
+  -p 9487:9487 \
+  -v "$(pwd)/data:/data" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -e CAPY2API_CONFIG=/data/config.json \
+  -e TZ=Asia/Shanghai \
+  thanatosxingyu/capy2api:latest
+```
+
+Windows PowerShell：
+
+```powershell
+docker pull thanatosxingyu/capy2api:latest
+docker pull thanatosxingyu/capy2api-device:latest
+docker tag thanatosxingyu/capy2api-device:latest capy2api-device:latest
+docker run -d `
+  --name capy2api `
+  --restart unless-stopped `
+  --pull always `
+  -p 9487:9487 `
+  -v "${PWD}/data:/data" `
+  -v /var/run/docker.sock:/var/run/docker.sock `
+  -e CAPY2API_CONFIG=/data/config.json `
+  -e TZ=Asia/Shanghai `
+  thanatosxingyu/capy2api:latest
+```
+
+容器启动后访问 `http://localhost:9487`，首次访问控制台时设置管理密码。数据保存在当前目录的 `data/` 目录。命令默认挂载 `/var/run/docker.sock` 供自动设备池创建 3 个设备容器；如不需要自动设备池，可删除该挂载并在设置中关闭自动设备池。自动设备池默认使用 `capy2api-device:latest`，上面的命令已拉取 `thanatosxingyu/capy2api-device:latest` 并打上该默认标签；也可以在控制台“系统设置 → 自动设备池”中直接填写 `thanatosxingyu/capy2api-device:latest`。
+
+### 使用 Compose 本地构建
+
+Compose 配置默认基于当前仓库在本地构建镜像，无需拉取已发布的镜像。
 
 ```bash
 docker compose up -d --build

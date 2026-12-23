@@ -138,7 +138,49 @@ go run .
 
 ## Docker
 
-The Compose configuration builds images locally from this repository, so no published image is required.
+### One-click deployment (Docker Hub image)
+
+Published images: `thanatosxingyu/capy2api:latest` (gateway) and `thanatosxingyu/capy2api-device:latest` (device container). The command below pulls both images, tags the device image with the default name, and starts the gateway container:
+
+```bash
+docker pull thanatosxingyu/capy2api:latest && \
+docker pull thanatosxingyu/capy2api-device:latest && \
+docker tag thanatosxingyu/capy2api-device:latest capy2api-device:latest && \
+docker run -d \
+  --name capy2api \
+  --restart unless-stopped \
+  --pull always \
+  -p 9487:9487 \
+  -v "$(pwd)/data:/data" \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -e CAPY2API_CONFIG=/data/config.json \
+  -e TZ=Asia/Shanghai \
+  thanatosxingyu/capy2api:latest
+```
+
+Windows PowerShell:
+
+```powershell
+docker pull thanatosxingyu/capy2api:latest
+docker pull thanatosxingyu/capy2api-device:latest
+docker tag thanatosxingyu/capy2api-device:latest capy2api-device:latest
+docker run -d `
+  --name capy2api `
+  --restart unless-stopped `
+  --pull always `
+  -p 9487:9487 `
+  -v "${PWD}/data:/data" `
+  -v /var/run/docker.sock:/var/run/docker.sock `
+  -e CAPY2API_CONFIG=/data/config.json `
+  -e TZ=Asia/Shanghai `
+  thanatosxingyu/capy2api:latest
+```
+
+Open `http://localhost:9487` after the container starts and set the management password on the first console visit. Data is stored in the local `data/` directory. The command mounts `/var/run/docker.sock` by default so the automatic device pool can start 3 device containers; if you do not want the pool, remove the mount and disable it in Settings. The automatic device pool uses `capy2api-device:latest` by default; the command above pulls `thanatosxingyu/capy2api-device:latest` and tags it with that default name. You can also set the device container image to `thanatosxingyu/capy2api-device:latest` under Settings → Automatic device pool.
+
+### Local Compose build
+
+The Compose configuration builds images locally from this repository by default, so no published image is required.
 
 ```bash
 docker compose up -d --build
