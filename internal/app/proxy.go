@@ -117,7 +117,6 @@ func (p *Proxy) resolveRoutesWithDeviceWait(ctx context.Context, requestedModel 
 			log.Printf("request timed out waiting for online device model=%s waited=%s", noDevice.Model, waitTimeout)
 			return nil, err
 		}
-		p.devicePool.Trigger()
 	}
 }
 

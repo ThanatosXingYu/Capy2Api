@@ -264,6 +264,9 @@ func (p *DevicePool) EnsureModelDevice(modelID string, requireToolCapable bool) 
 	if modelID == "" || !devicePoolEnabled(p.config.Snapshot().Config) {
 		return false
 	}
+	if status := p.Status(); strings.Contains(status.Error, "Docker Socket 不可用") {
+		return false
+	}
 	now := time.Now()
 	for _, account := range p.store.Accounts() {
 		if !devicePoolAccountEligible(account) {
