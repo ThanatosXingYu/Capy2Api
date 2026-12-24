@@ -633,3 +633,42 @@ func TestBuiltinWaitDoesNotFakeCompletion(t *testing.T) {
 		t.Fatalf("retry prompt did not tell the model to use client wait tools:\n%s", secondMessage)
 	}
 }
+
+func TestBuiltinWaitMultiAccount50Runs(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.importAccountWithCookie("test-cookie-2")
+	env.setEventMode("native_wait")
+	env.setAssistantText("The lease is still pending; I will continue with the next step.")
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
+	for i := 0; i < 50; i++ {
+		recorder := env.proxyRequest("/v1/responses", body)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("run %d: status = %d, body = %s", i, recorder.Code, recorder.Body.String())
+		}
+		if strings.Contains(recorder.Body.String(), "Capy built-in tool wait is not available through this API") || strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
+			t.Fatalf("run %d: built-in wait must not be reported as completed:\n%s", i, recorder.Body.String())
+		}
+		if !strings.Contains(recorder.Body.String(), "The lease is still pending") {
+			t.Fatalf("run %d: expected retry summary from second account:\n%s", i, recorder.Body.String())
+		}
+	}
+}
+
+func TestDuplicateToolCallMultiAccount50Runs(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.importAccountWithCookie("test-cookie-2")
+	env.setAssistantTextForUser("user_1", `{"tool_calls":[{"name":"Bash","arguments":{"command":"echo hello"}}]}`)
+	env.setAssistantTextForUser("user_2", "The command already ran; continuing with the next step.")
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run echo"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"echo hello\"}"},{"type":"function_call_output","call_id":"call_1","output":"hello"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
+	for i := 0; i < 50; i++ {
+		recorder := env.proxyRequest("/v1/responses", body)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("run %d: status = %d, body = %s", i, recorder.Code, recorder.Body.String())
+		}
+		if !strings.Contains(recorder.Body.String(), "The command already ran") {
+			t.Fatalf("run %d: expected summary from second account:\n%s", i, recorder.Body.String())
+		}
+	}
+}
