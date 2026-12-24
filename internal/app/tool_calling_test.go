@@ -125,6 +125,12 @@ func TestParseToolCallsFromText(t *testing.T) {
 		{"code fence", "```json\n{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Shanghai\\\"}\"}]}\n```", 1, ""},
 		{"openai style", `{"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"}}]}`, 1, ""},
 		{"parallel", `{"tool_calls":[{"name":"get_weather","arguments":{"city":"Shanghai"}},{"name":"get_time","arguments":{}}]}`, 2, ""},
+		{"message_user wrapper", `{"tool_calls":[{"name":"message_user","arguments":{"state":"final","text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]}"}}]}`, 1, ""},
+		{"message_user plain text", `{"tool_calls":[{"name":"message_user","arguments":{"state":"final","text":"Hello"}}]}`, 0, ""},
+		{"message_user empty text", `{"tool_calls":[{"name":"message_user","arguments":{"state":"final","text":""}}]}`, 0, ""},
+		{"message_user mixed", `{"tool_calls":[{"name":"message_user","arguments":{"state":"final","text":"Calling tool"}},{"name":"get_weather","arguments":{"city":"Shanghai"}}]}`, 1, ""},
+		{"message_user function wrapper", `{"tool_calls":[{"type":"function","function":{"name":"message_user","arguments":"{\"state\":\"final\",\"text\":\"{\\\"tool_calls\\\":[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Shanghai\\\"}}]}\"}"}}]}`, 1, ""},
+		{"message_user bare", `{"name":"message_user","arguments":"{\"text\":\"{\\\"tool_calls\\\":[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Shanghai\\\"}}]}\"}","id":"call_1"}`, 1, ""},
 		{"normal text", `The weather is sunny.`, 0, ""},
 		{"invalid arguments", `{"tool_calls":[{"name":"get_weather","arguments":"not-json"}]}`, 0, "tool_call_arguments_invalid"},
 		{"unknown tool", `{"tool_calls":[{"name":"unknown_tool","arguments":{}}]}`, 0, "tool_call_unknown_tool"},
@@ -319,6 +325,46 @@ func TestAccountRotationOnSuspendedAccount(t *testing.T) {
 	}
 	if statusByID[first.ID] != "banned" {
 		t.Fatalf("first account status = %q, want banned", statusByID[first.ID])
+	}
+	if statusByID[second.ID] != "active" {
+		t.Fatalf("second account status = %q, want active", statusByID[second.ID])
+	}
+}
+
+func TestWorkingMessageFallback(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setEventMode("working_only")
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "WORKING") {
+		t.Fatalf("working message was not used as fallback: %s", recorder.Body.String())
+	}
+}
+
+func TestEmptyResponseRetriesNextAccount(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setEmptyUser1(true)
+	env.setAssistantText("HELLO")
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "HELLO") {
+		t.Fatalf("empty response did not retry the second account: %s", recorder.Body.String())
+	}
+	statusByID := map[string]string{}
+	for _, account := range env.store.Accounts() {
+		statusByID[account.ID] = account.Status
+	}
+	if statusByID[first.ID] != "active" {
+		t.Fatalf("first account status = %q, want active after empty response", statusByID[first.ID])
 	}
 	if statusByID[second.ID] != "active" {
 		t.Fatalf("second account status = %q, want active", statusByID[second.ID])

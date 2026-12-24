@@ -258,6 +258,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 	bufferForTools := toolSpec != nil && streaming
 	var lastRunErr *capyRunError
+	toolRetryUsed := false
 	for routeIndex, route := range routes {
 		audit.UpstreamModel = route.Upstream
 		audit.AccountID = route.Account.ID
@@ -316,6 +317,15 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 		if toolSpec != nil {
 			if toolErr := applyToolCallsToResult(&result, toolSpec); toolErr != nil {
+				if toolErr.Code == "empty_upstream_response" && routeIndex < len(routes)-1 {
+					lastRunErr = toolErr
+					continue
+				}
+				if toolErr.Code == "model_tools_unsupported" && !toolRetryUsed && routeIndex < len(routes)-1 {
+					toolRetryUsed = true
+					lastRunErr = toolErr
+					continue
+				}
 				audit.Error = toolErr.Message
 				writeOpenAIError(w, toolErr.Status, toolErr.Code, toolErr.Message)
 				return
@@ -323,6 +333,10 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		}
 		if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
 			runErr := &capyRunError{Status: http.StatusBadGateway, Code: "empty_upstream_response", Message: "upstream returned an empty response"}
+			if routeIndex < len(routes)-1 {
+				lastRunErr = runErr
+				continue
+			}
 			audit.Error = runErr.Message
 			writeOpenAIError(w, runErr.Status, runErr.Code, runErr.Message)
 			return
@@ -411,6 +425,7 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 	finalSeen := false
 	consecutiveErrors := 0
 	pollInterval := 350 * time.Millisecond
+	lastWorkingText := ""
 
 	for {
 		if ctx.Err() != nil {
@@ -496,6 +511,8 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 										markFirstToken()
 									}
 									finalSeen = true
+								} else if args.Text != "" {
+									lastWorkingText = args.Text
 								}
 							}
 						case "end_turn":
@@ -551,6 +568,13 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 		if !sleepContext(ctx, pollInterval) {
 			continue
 		}
+	}
+	if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(lastWorkingText) != "" {
+		result.Content = lastWorkingText
+		if err := emitter.Content(result.Content); err != nil {
+			return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+		}
+		markFirstToken()
 	}
 	if result.Content == "" && result.Reasoning == "" {
 		result.FinishReason = "stop"

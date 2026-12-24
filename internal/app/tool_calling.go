@@ -178,9 +178,20 @@ Function-calling rules:
 	} else {
 		builder.WriteString("- Parallel function calls are disabled: call at most one function.\n")
 	}
+	if spec.RequireToolCall {
+		builder.WriteString("\nIMPORTANT: tool_choice is required. Your entire response must be the JSON object with tool_calls; do not output plain text.")
+		if spec.ToolChoiceName != "" {
+			builder.WriteString(" Call the function \"" + spec.ToolChoiceName + "\".")
+		}
+	}
 	return builder.String()
 }
+
 func parseToolCallsFromText(text string, spec *toolCallingSpec) ([]chatToolCall, string, error) {
+	return parseToolCallsFromTextDepth(text, spec, 0)
+}
+
+func parseToolCallsFromTextDepth(text string, spec *toolCallingSpec, depth int) ([]chatToolCall, string, error) {
 	if spec == nil || len(spec.Tools) == 0 {
 		return nil, text, nil
 	}
@@ -192,6 +203,17 @@ func parseToolCallsFromText(text string, spec *toolCallingSpec) ([]chatToolCall,
 		var value any
 		if err := json.Unmarshal([]byte(candidate), &value); err != nil {
 			continue
+		}
+		if depth < 4 {
+			if calls, remaining, handled, err := parseCapyBuiltinWrappedToolCalls(value, spec, depth); handled {
+				if err != nil {
+					return nil, "", err
+				}
+				if len(calls) > 0 {
+					return calls, remaining, nil
+				}
+				return nil, remaining, nil
+			}
 		}
 		calls, isToolCall, err := normalizeToolCalls(value, spec)
 		if err != nil {
@@ -223,6 +245,103 @@ func parseToolCallsFromText(text string, spec *toolCallingSpec) ([]chatToolCall,
 		return calls, remaining, nil
 	}
 	return nil, text, nil
+}
+
+func parseCapyBuiltinWrappedToolCalls(value any, spec *toolCallingSpec, depth int) ([]chatToolCall, string, bool, error) {
+	object, ok := value.(map[string]any)
+	if !ok {
+		return nil, "", false, nil
+	}
+	if rawCalls, exists := object["tool_calls"]; exists {
+		items, ok := rawCalls.([]any)
+		if !ok {
+			return nil, "", false, nil
+		}
+		hasMessageUser := false
+		calls := make([]chatToolCall, 0, len(items))
+		remainingParts := make([]string, 0, len(items))
+		for _, item := range items {
+			if text, isMessageUser := capyMessageUserText(item); isMessageUser {
+				hasMessageUser = true
+				if strings.TrimSpace(text) != "" {
+					innerCalls, innerRemaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+					if err != nil {
+						return nil, "", true, err
+					}
+					calls = append(calls, innerCalls...)
+					if strings.TrimSpace(innerRemaining) != "" {
+						remainingParts = append(remainingParts, innerRemaining)
+					}
+				}
+				continue
+			}
+			call, err := parseToolCallItem(item, spec)
+			if err != nil {
+				return nil, "", true, err
+			}
+			calls = append(calls, call)
+		}
+		if !hasMessageUser {
+			return nil, "", false, nil
+		}
+		return calls, strings.Join(remainingParts, "\n"), true, nil
+	}
+	if text, isMessageUser := capyMessageUserText(object); isMessageUser {
+		if strings.TrimSpace(text) == "" {
+			return nil, "", true, nil
+		}
+		calls, remaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+		if err != nil {
+			return nil, "", true, err
+		}
+		return calls, remaining, true, nil
+	}
+	return nil, "", false, nil
+}
+
+func capyMessageUserText(item any) (string, bool) {
+	object, ok := item.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	name := ""
+	var rawArguments any
+	if function, ok := object["function"].(map[string]any); ok {
+		name, _ = function["name"].(string)
+		rawArguments = function["arguments"]
+	} else {
+		name, _ = object["name"].(string)
+		rawArguments = object["arguments"]
+	}
+	if !strings.EqualFold(strings.TrimSpace(name), "message_user") {
+		return "", false
+	}
+	arguments := map[string]any{}
+	switch typed := rawArguments.(type) {
+	case map[string]any:
+		arguments = typed
+	case string:
+		if strings.TrimSpace(typed) != "" {
+			_ = json.Unmarshal([]byte(typed), &arguments)
+		}
+	}
+	text := ""
+	if value, exists := arguments["text"]; exists {
+		switch typed := value.(type) {
+		case string:
+			text = typed
+		default:
+			if encoded, err := json.Marshal(typed); err == nil {
+				text = string(encoded)
+			}
+		}
+	}
+	if text == "" {
+		if direct, ok := object["text"].(string); ok {
+			text = direct
+		}
+	}
+	return text, true
 }
 
 func jsonCandidates(text string) []string {

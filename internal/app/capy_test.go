@@ -35,6 +35,7 @@ type fakeCapyEnv struct {
 	assistantText string
 	suspendUser1  bool
 	quotaUser1    bool
+	emptyUser1    bool
 }
 
 func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
@@ -163,6 +164,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		env.mu.Lock()
 		mode := env.eventMode
 		assistantText := env.assistantText
+		emptyUser1 := env.emptyUser1
 		env.mu.Unlock()
 		items := []any{
 			map[string]any{
@@ -191,7 +193,31 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				"payload":   map[string]any{"code": code, "message": message, "retryable": false},
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
+		case "working_only":
+			items = append(items, map[string]any{
+				"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
+				"payload": map[string]any{
+					"blocks": []any{
+						map[string]any{"id": "b1", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "working", "text": "WORKING"}},
+						map[string]any{"id": "b2", "type": "tool_use", "toolName": "end_turn", "args": map[string]any{}},
+					},
+					"stopReason": "tool_use",
+					"usage":      map[string]any{"inputTokens": 10, "outputTokens": 5, "cacheReadTokens": 0, "reasoningTokens": 0},
+				},
+				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+			})
 		default:
+			if emptyUser1 && fakeJWTSubject(r) == "user_1" {
+				items = append(items, map[string]any{
+					"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
+					"payload": map[string]any{
+						"blocks": []any{}, "stopReason": "end_turn",
+						"usage": map[string]any{"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "reasoningTokens": 0},
+					},
+					"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+				})
+				break
+			}
 			text := "HELLO"
 			if assistantText != "" {
 				text = assistantText
@@ -303,6 +329,12 @@ func (e *fakeCapyEnv) setSuspendUser1(suspend bool) {
 func (e *fakeCapyEnv) setQuotaUser1(quota bool) {
 	e.mu.Lock()
 	e.quotaUser1 = quota
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setEmptyUser1(empty bool) {
+	e.mu.Lock()
+	e.emptyUser1 = empty
 	e.mu.Unlock()
 }
 
