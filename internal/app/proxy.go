@@ -98,11 +98,12 @@ type capyRunError struct {
 func (e *capyRunError) Error() string { return e.Message }
 
 type capyRunResult struct {
-	Content      string
-	Reasoning    string
-	ToolCalls    []chatToolCall
-	Usage        tokenUsage
-	FinishReason string
+	Content            string
+	Reasoning          string
+	ToolCalls          []chatToolCall
+	Usage              tokenUsage
+	FinishReason       string
+	UpstreamStopReason string
 }
 
 type capyEmitter interface {
@@ -238,6 +239,21 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		writeOpenAIError(w, http.StatusBadRequest, "unsupported_parameter", audit.Error)
 		return
 	}
+	if toolSpec != nil {
+		filtered := make([]ModelRoute, 0, len(routes))
+		for _, route := range routes {
+			if route.Account.ToolCapable != nil && !*route.Account.ToolCapable {
+				continue
+			}
+			filtered = append(filtered, route)
+		}
+		if len(filtered) == 0 {
+			audit.Error = "no active tool-capable account is available for this model"
+			writeOpenAIError(w, http.StatusServiceUnavailable, "no_active_tool_capable_account", audit.Error)
+			return
+		}
+		routes = filtered
+	}
 	toolInstructions := buildToolInstructions(toolSpec)
 
 	systemPrompt := ""
@@ -251,6 +267,16 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		return
 	}
 	reasoningMode := resolveReasoningMode(routes[0].Model, requestedReasoningEffort(chatPayload))
+	historyFunctionCalls, historyFunctionCallOutputs := countToolHistory(payload, responsesCompat)
+	toolCount := 0
+	if toolSpec != nil {
+		toolCount = len(toolSpec.Tools)
+	}
+	logToolRequest := toolSpec != nil || historyFunctionCalls > 0 || historyFunctionCallOutputs > 0
+	if logToolRequest {
+		log.Printf("tool_request request_id=%s path=%s model=%s tools=%d history_function_calls=%d history_function_call_outputs=%d tool_choice_original=%s tool_choice_upstream=%s tool_choice_transport=prompt",
+			requestID, r.URL.Path, requestedModel, toolCount, historyFunctionCalls, historyFunctionCallOutputs, rawToolChoiceValue(payload), effectiveToolChoiceValue(toolSpec))
+	}
 
 	timeout := time.Duration(config.RequestTimeoutSecs) * time.Second
 	requestContext, cancel := context.WithTimeout(r.Context(), timeout)
@@ -258,7 +284,6 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 	bufferForTools := toolSpec != nil && streaming
 	var lastRunErr *capyRunError
-	toolRetryUsed := false
 	for routeIndex, route := range routes {
 		audit.UpstreamModel = route.Upstream
 		audit.AccountID = route.Account.ID
@@ -321,15 +346,27 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 					lastRunErr = toolErr
 					continue
 				}
-				if toolErr.Code == "model_tools_unsupported" && !toolRetryUsed && routeIndex < len(routes)-1 {
-					toolRetryUsed = true
-					lastRunErr = toolErr
-					continue
+				if toolErr.Code == "model_tools_unsupported" {
+					p.recordAccountRotationError(route.Account.ID, toolErr)
+					log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=error tool_calls=- error=%s",
+						requestID, route.Account.ID, route.Upstream, result.UpstreamStopReason, toolErr.Message)
+					if routeIndex < len(routes)-1 {
+						lastRunErr = toolErr
+						continue
+					}
+				}
+				if toolErr.Code == "tool_call_unknown_tool" {
+					log.Printf("tool_call_unknown_tool request_id=%s account=%s upstream_model=%s error=%s available_tools=%s raw_upstream_response=%s",
+						requestID, route.Account.ID, route.Upstream, toolErr.Message, toolNames(toolSpec), truncateLogValue(result.Content, 4000))
 				}
 				audit.Error = toolErr.Message
 				writeOpenAIError(w, toolErr.Status, toolErr.Code, toolErr.Message)
 				return
 			}
+		}
+		if logToolRequest {
+			log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=%s tool_calls=%s content_chars=%d",
+				requestID, route.Account.ID, route.Upstream, result.UpstreamStopReason, result.FinishReason, toolCallNames(result.ToolCalls), len(result.Content))
 		}
 		if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
 			runErr := &capyRunError{Status: http.StatusBadGateway, Code: "empty_upstream_response", Message: "upstream returned an empty response"}
@@ -415,16 +452,20 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	writeOpenAIError(w, http.StatusTooManyRequests, "insufficient_quota", "no active account is available for this model")
 }
 
+var capyNoProgressTimeout = 90 * time.Second
+var capyPollInterval = 350 * time.Millisecond
+
 func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func()) (capyRunResult, *capyRunError) {
 	result := capyRunResult{FinishReason: "stop"}
 	seen := map[string]bool{}
+	seenBlocks := map[string]bool{}
 	lastEventID := ""
 	startedAt := time.Now()
 	lastEventAt := startedAt
 	sawAssistant := false
 	finalSeen := false
 	consecutiveErrors := 0
-	pollInterval := 350 * time.Millisecond
+	pollInterval := capyPollInterval
 	lastWorkingText := ""
 
 	for {
@@ -435,15 +476,26 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 			}
 			return result, &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
 		}
+		if time.Since(lastEventAt) > capyNoProgressTimeout {
+			p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
+			return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: fmt.Sprintf("Capy request made no progress for %s", capyNoProgressTimeout)}
+		}
 		page, err := p.capy.Events(ctx, route.Account.ID, route.Account.OrgID, jamID, lastEventID)
 		if err != nil {
 			if capyCredentialsUnavailable(err) {
 				p.failAccount(route.Account.ID, err.Error(), true)
 				return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
 			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy event stream timed out"}
+			}
 			consecutiveErrors++
 			if consecutiveErrors >= 3 {
-				return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_error", Message: "Capy event stream failed: " + err.Error()}
+				code := "upstream_error"
+				if isStreamError(err) {
+					code = "upstream_stream_error"
+				}
+				return result, &capyRunError{Status: http.StatusBadGateway, Code: code, Message: "Capy event stream failed: " + err.Error()}
 			}
 			if !sleepContext(ctx, pollInterval) {
 				continue
@@ -469,16 +521,19 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 				if json.Unmarshal(event.Payload, &assistant) != nil {
 					continue
 				}
-				if assistant.Usage != nil {
-					result.Usage.Input += assistant.Usage.InputTokens
-					result.Usage.Output += assistant.Usage.OutputTokens
-					result.Usage.Cached += assistant.Usage.CacheReadTokens
-					result.Usage.Reasoning += assistant.Usage.ReasoningTokens
-				}
+				newContent := false
 				for _, block := range assistant.Blocks {
+					blockKey := strings.TrimSpace(block.ID)
+					if blockKey != "" {
+						if seenBlocks[blockKey] {
+							continue
+						}
+						seenBlocks[blockKey] = true
+					}
+					newContent = true
 					switch block.Type {
 					case "thinking":
-						if block.Text != "" {
+						if block.Text != "" && !contentAlreadyEmitted(result.Reasoning, block.Text) {
 							result.Reasoning += block.Text
 							if err := emitter.Reasoning(block.Text); err != nil {
 								p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
@@ -487,7 +542,7 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 							markFirstToken()
 						}
 					case "text":
-						if block.Text != "" {
+						if block.Text != "" && !contentAlreadyEmitted(result.Content, block.Text) {
 							result.Content += block.Text
 							if err := emitter.Content(block.Text); err != nil {
 								p.interruptJam(route.Account.ID, route.Account.OrgID, jamID)
@@ -519,6 +574,15 @@ func (p *Proxy) runCapyJam(ctx context.Context, route ModelRoute, jamID string, 
 							finalSeen = true
 						}
 					}
+				}
+				if newContent && assistant.Usage != nil {
+					result.Usage.Input += assistant.Usage.InputTokens
+					result.Usage.Output += assistant.Usage.OutputTokens
+					result.Usage.Cached += assistant.Usage.CacheReadTokens
+					result.Usage.Reasoning += assistant.Usage.ReasoningTokens
+				}
+				if strings.TrimSpace(assistant.StopReason) != "" {
+					result.UpstreamStopReason = strings.TrimSpace(assistant.StopReason)
 				}
 				if assistant.StopReason == "refusal" {
 					result.FinishReason = "content_filter"
@@ -608,6 +672,28 @@ func sleepContext(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
+func isStreamError(err error) bool {
+	if err == nil {
+		return false
+	}
+	texts := []string{err.Error()}
+	var apiError *capyAPIError
+	if errors.As(err, &apiError) {
+		texts = append(texts, apiError.Code, apiError.Message, apiError.Body)
+	}
+	for _, text := range texts {
+		lower := strings.ToLower(text)
+		for _, marker := range []string{
+			"unexpected eof", "eof", "connection reset", "broken pipe", "stream", "response body closed",
+		} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func sortCapyEvents(events []CapyEvent) {
 	for i := 1; i < len(events); i++ {
 		for j := i; j > 0; j-- {
@@ -635,8 +721,17 @@ func contextLengthErrorText(value string) bool {
 }
 
 func (p *Proxy) mapCapyError(err error) *capyRunError {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy request timed out"}
+	}
+	if errors.Is(err, context.Canceled) {
+		return &capyRunError{Status: 499, Code: "client_closed_request", Message: "client disconnected"}
+	}
 	if contextLengthErrorText(err.Error()) {
 		return &capyRunError{Status: http.StatusBadRequest, Code: "context_length_exceeded", Message: err.Error()}
+	}
+	if toolsUnsupportedErrorText(err.Error()) {
+		return &capyRunError{Status: http.StatusBadRequest, Code: "model_tools_unsupported", Message: err.Error()}
 	}
 	if capyCredentialsUnavailable(err) {
 		return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
@@ -657,18 +752,27 @@ func (p *Proxy) mapCapyError(err error) *capyRunError {
 		case http.StatusBadRequest, http.StatusUnprocessableEntity:
 			status = http.StatusBadRequest
 			code = "invalid_request_error"
+		case http.StatusPaymentRequired:
+			status = http.StatusTooManyRequests
+			code = "insufficient_quota"
 		case http.StatusUnauthorized, http.StatusForbidden:
 			status = http.StatusBadGateway
 			code = "upstream_auth_error"
 		case http.StatusTooManyRequests:
 			status = http.StatusTooManyRequests
 			code = "rate_limit_exceeded"
+		case http.StatusGatewayTimeout:
+			status = http.StatusGatewayTimeout
+			code = "upstream_timeout"
 		}
 		message := apiError.Message
 		if message == "" {
 			message = apiError.Error()
+			if body := strings.TrimSpace(apiError.Body); body != "" {
+				message += ": " + body
+			}
 		}
-		if apiError.Status == http.StatusTooManyRequests {
+		if apiError.Status == http.StatusTooManyRequests || apiError.Status == http.StatusPaymentRequired {
 			if mapped := capyErrorCode(apiError.Code); mapped != "" && mapped != "upstream_error" {
 				code = mapped
 			}
@@ -676,6 +780,20 @@ func (p *Proxy) mapCapyError(err error) *capyRunError {
 		return &capyRunError{Status: status, Code: code, Message: message}
 	}
 	return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_error", Message: err.Error()}
+}
+
+func toolsUnsupportedErrorText(value string) bool {
+	lower := strings.ToLower(value)
+	for _, marker := range []string{
+		"tools are not supported", "tool calling is not supported", "function calling is not supported",
+		"does not support tools", "does not support function", "tool_choice is not supported",
+		"model_tools_unsupported", "tools_unsupported",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func normalizeCapyErrorCode(code string) string {
@@ -686,15 +804,19 @@ func normalizeCapyErrorCode(code string) string {
 
 func mapCapyErrorStatus(code string) int {
 	switch normalizeCapyErrorCode(code) {
-	case "insufficient_credits", "insufficientcredits":
+	case "insufficient_credits", "insufficientcredits", "insufficient_quota", "rate_limit_exceeded", "ratelimitexceeded":
 		return http.StatusTooManyRequests
-	case "context_length_exceeded", "contextlength", "context_length", "prompt_too_long", "max_tokens_exceeded":
+	case "context_length_exceeded", "contextlength", "context_length", "prompt_too_long", "max_tokens_exceeded", "model_tools_unsupported":
 		return http.StatusBadRequest
 	case "region_unsupported", "account_suspended", "accountsuspended":
 		return http.StatusForbidden
 	case "modelselection.rejected", "model_not_found", "invalid_request":
 		return http.StatusBadRequest
-	case "unauthorized", "forbidden":
+	case "upstream_timeout":
+		return http.StatusGatewayTimeout
+	case "no_active_tool_capable_account":
+		return http.StatusServiceUnavailable
+	case "unauthorized", "forbidden", "upstream_stream_error":
 		return http.StatusBadGateway
 	default:
 		return http.StatusBadGateway
@@ -703,8 +825,10 @@ func mapCapyErrorStatus(code string) int {
 
 func capyErrorCode(code string) string {
 	switch normalizeCapyErrorCode(code) {
-	case "insufficient_credits", "insufficientcredits":
+	case "insufficient_credits", "insufficientcredits", "insufficient_quota":
 		return "insufficient_quota"
+	case "rate_limit_exceeded", "ratelimitexceeded":
+		return "rate_limit_exceeded"
 	case "context_length_exceeded", "contextlength", "context_length", "prompt_too_long", "max_tokens_exceeded":
 		return "context_length_exceeded"
 	case "region_unsupported":
@@ -713,6 +837,12 @@ func capyErrorCode(code string) string {
 		return "account_suspended"
 	case "modelselection.rejected":
 		return "model_not_found"
+	case "model_tools_unsupported":
+		return "model_tools_unsupported"
+	case "upstream_timeout":
+		return "upstream_timeout"
+	case "upstream_stream_error":
+		return "upstream_stream_error"
 	case "":
 		return "upstream_error"
 	default:
@@ -758,7 +888,7 @@ func isAccountRotationError(runErr *capyRunError) bool {
 		return false
 	}
 	switch runErr.Code {
-	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded":
+	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported":
 		return true
 	default:
 		return false
@@ -774,8 +904,48 @@ func (p *Proxy) recordAccountRotationError(accountID string, runErr *capyRunErro
 		p.markAccountBanned(accountID, runErr.Message)
 	case "upstream_auth_error":
 		p.failAccount(accountID, runErr.Message, true)
-	case "insufficient_quota", "rate_limit_exceeded":
-		// Keep the account active; rotate only for this request.
+	case "insufficient_quota":
+		p.markAccountQuotaExhausted(accountID, runErr.Message)
+	case "rate_limit_exceeded":
+		p.markAccountRateLimited(accountID, runErr.Message)
+	case "model_tools_unsupported":
+		p.markAccountToolUnsupported(accountID, runErr.Message)
+	}
+}
+
+func (p *Proxy) markAccountQuotaExhausted(accountID, reason string) {
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		account.Status = "quota_exhausted"
+		account.Enabled = false
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark quota exhausted account %s: %v", accountID, err)
+	}
+}
+
+func (p *Proxy) markAccountRateLimited(accountID, reason string) {
+	until := time.Now().UTC().Add(60 * time.Second)
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		account.CooldownUntil = &until
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark rate limited account %s: %v", accountID, err)
+	}
+}
+
+func (p *Proxy) markAccountToolUnsupported(accountID, reason string) {
+	capable := false
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		account.ToolCapable = &capable
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark tool-unsupported account %s: %v", accountID, err)
 	}
 }
 
@@ -901,15 +1071,29 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 		builder.WriteString(strings.Join(systemParts, "\n\n"))
 		builder.WriteString("\n\n")
 	}
+	if strings.TrimSpace(toolInstructions) != "" {
+		builder.WriteString("Function-calling protocol requested by the user:\n")
+		builder.WriteString(strings.TrimSpace(toolInstructions))
+		builder.WriteString("\n\n")
+	}
 	if len(conversation) == 1 && strings.EqualFold(conversation[0].Role, "user") {
 		builder.WriteString(chatMessageText(conversation[0].Content))
-		if strings.TrimSpace(toolInstructions) != "" {
-			builder.WriteString("\n\n---\nFunction-calling protocol requested by the user:\n")
-			builder.WriteString(strings.TrimSpace(toolInstructions))
-		}
 		return strings.TrimSpace(builder.String()), nil
 	}
-	builder.WriteString("The following is a conversation transcript. Continue as the assistant and reply to the last user message.\n\n")
+	builder.WriteString("The following is a conversation transcript. Continue as the assistant and respond to the latest message.\n\n")
+	callNames := map[string]string{}
+	for _, message := range conversation {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "assistant") {
+			continue
+		}
+		for _, call := range message.ToolCalls {
+			id := strings.TrimSpace(call.ID)
+			name := strings.TrimSpace(call.Function.Name)
+			if id != "" && name != "" {
+				callNames[id] = name
+			}
+		}
+	}
 	for _, message := range conversation {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		label := "User"
@@ -922,7 +1106,11 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 			label = "System"
 		}
 		if role == "tool" && strings.TrimSpace(message.ToolCallID) != "" {
-			label = "Tool result [" + strings.TrimSpace(message.ToolCallID) + "]"
+			callID := strings.TrimSpace(message.ToolCallID)
+			label = "Tool result [" + callID + "]"
+			if name := callNames[callID]; name != "" {
+				label += " (" + name + ")"
+			}
 		}
 		if role == "assistant" && strings.TrimSpace(message.ReasoningContent) != "" {
 			builder.WriteString("Assistant reasoning: ")
@@ -961,11 +1149,131 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 			}
 		}
 	}
-	if strings.TrimSpace(toolInstructions) != "" {
-		builder.WriteString("---\nFunction-calling protocol requested by the user:\n")
-		builder.WriteString(strings.TrimSpace(toolInstructions))
+	lastRole := strings.ToLower(strings.TrimSpace(conversation[len(conversation)-1].Role))
+	switch lastRole {
+	case "tool":
+		builder.WriteString("The latest message is a tool result. Use the tool result(s) above to answer the user's request. Do not repeat a function call that already has a matching tool result with the same name and arguments. If no further function call is needed, reply with the final answer in plain text.")
+	case "user":
+		if strings.TrimSpace(toolInstructions) != "" {
+			builder.WriteString("If the user's latest message requires a function call, reply with only the JSON object described in the system instructions. Otherwise answer normally in plain text.")
+		}
+	case "assistant":
+		builder.WriteString("Continue the assistant response.")
 	}
 	return strings.TrimSpace(builder.String()), nil
+}
+
+func rawToolChoiceValue(payload map[string]json.RawMessage) string {
+	raw, ok := payload["tool_choice"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "auto"
+	}
+	var compact bytes.Buffer
+	if json.Compact(&compact, raw) == nil {
+		return compact.String()
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+func effectiveToolChoiceValue(spec *toolCallingSpec) string {
+	if spec == nil {
+		return "none"
+	}
+	if spec.ToolChoiceName != "" {
+		return "required:" + spec.ToolChoiceName
+	}
+	if strings.TrimSpace(spec.ToolChoice) == "" {
+		return "auto"
+	}
+	return spec.ToolChoice
+}
+
+func countToolHistory(payload map[string]json.RawMessage, responsesCompat bool) (int, int) {
+	if responsesCompat {
+		raw, ok := payload["input"]
+		if !ok {
+			return 0, 0
+		}
+		var value any
+		if json.Unmarshal(raw, &value) != nil {
+			return 0, 0
+		}
+		items := make([]any, 0)
+		switch typed := value.(type) {
+		case []any:
+			items = typed
+		case map[string]any:
+			items = []any{typed}
+		}
+		calls, outputs := 0, 0
+		for _, rawItem := range items {
+			item, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch item["type"] {
+			case "function_call":
+				calls++
+			case "function_call_output":
+				outputs++
+			}
+		}
+		return calls, outputs
+	}
+	raw, ok := payload["messages"]
+	if !ok {
+		return 0, 0
+	}
+	var messages []chatMessage
+	if json.Unmarshal(raw, &messages) != nil {
+		return 0, 0
+	}
+	calls, outputs := 0, 0
+	for _, message := range messages {
+		calls += len(message.ToolCalls)
+		if strings.EqualFold(strings.TrimSpace(message.Role), "tool") {
+			outputs++
+		}
+	}
+	return calls, outputs
+}
+
+func toolCallNames(calls []chatToolCall) string {
+	if len(calls) == 0 {
+		return "-"
+	}
+	names := make([]string, 0, len(calls))
+	for _, call := range calls {
+		name := strings.TrimSpace(call.Function.Name)
+		if name == "" {
+			name = "unknown"
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ",")
+}
+
+func toolNames(spec *toolCallingSpec) string {
+	if spec == nil || len(spec.Tools) == 0 {
+		return "-"
+	}
+	names := make([]string, 0, len(spec.Tools))
+	for _, tool := range spec.Tools {
+		names = append(names, tool.Name)
+	}
+	return strings.Join(names, ",")
+}
+
+func truncateLogValue(value string, max int) string {
+	value = strings.TrimSpace(value)
+	if max <= 0 {
+		return value
+	}
+	runes := []rune(value)
+	if len(runes) <= max {
+		return value
+	}
+	return string(runes[:max]) + "...(truncated)"
 }
 func chatMessageText(raw json.RawMessage) string {
 	trimmed := bytes.TrimSpace(raw)

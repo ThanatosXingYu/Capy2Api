@@ -1,11 +1,14 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 const testWeatherTool = `{"type":"function","name":"get_weather","description":"Get weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}`
@@ -101,7 +104,7 @@ func TestResponsesFunctionCallHistoryConversion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildCapyPrompt: %v", err)
 	}
-	for _, expected := range []string{"Assistant reasoning: Need weather data", "Assistant encrypted reasoning: enc_abc", "Assistant tool call [call_1]: get_weather", "Tool result [call_1]:"} {
+	for _, expected := range []string{"Assistant reasoning: Need weather data", "Assistant encrypted reasoning: enc_abc", "Assistant tool call [call_1]: get_weather", "Tool result [call_1] (get_weather):"} {
 		if !strings.Contains(prompt, expected) {
 			t.Fatalf("prompt missing %q:\n%s", expected, prompt)
 		}
@@ -235,10 +238,15 @@ func TestResponsesToolResultRoundTrip(t *testing.T) {
 	}
 	payload := env.lastJamPayload()
 	message, _ := payload["message"].(string)
-	for _, expected := range []string{"Assistant tool call [call_1]: get_weather", "Tool result [call_1]:", `{"temp":22}`} {
+	for _, expected := range []string{"Assistant tool call [call_1]: get_weather", "Tool result [call_1] (get_weather):", `{"temp":22}`, "Do not repeat a function call"} {
 		if !strings.Contains(message, expected) {
 			t.Fatalf("prompt missing %q:\n%s", expected, message)
 		}
+	}
+	protocolIndex := strings.LastIndex(message, "Function-calling protocol requested by the user:")
+	toolCallIndex := strings.Index(message, "Assistant tool call")
+	if protocolIndex < 0 || toolCallIndex < 0 || protocolIndex > toolCallIndex {
+		t.Fatalf("tool instructions must be in the system section before tool history: %s", message)
 	}
 	if !strings.Contains(recorder.Body.String(), "It is sunny in Shanghai.") {
 		t.Fatalf("final answer missing: %s", recorder.Body.String())
@@ -417,10 +425,375 @@ func TestAccountRotationOnQuotaError(t *testing.T) {
 	for _, account := range env.store.Accounts() {
 		statusByID[account.ID] = account.Status
 	}
-	if statusByID[first.ID] != "active" {
-		t.Fatalf("first account status = %q, want active after quota error", statusByID[first.ID])
+	if statusByID[first.ID] != "quota_exhausted" {
+		t.Fatalf("first account status = %q, want quota_exhausted after quota error", statusByID[first.ID])
 	}
 	if statusByID[second.ID] != "active" {
 		t.Fatalf("second account status = %q, want active", statusByID[second.ID])
+	}
+	for _, account := range env.store.Accounts() {
+		if account.ID == first.ID && account.Enabled {
+			t.Fatalf("quota exhausted account must be disabled: %+v", account)
+		}
+	}
+	before := len(env.jamPayloads)
+	recorder = env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "HELLO") {
+		t.Fatalf("second request failed: %d %s", recorder.Code, recorder.Body.String())
+	}
+	if len(env.jamPayloads) != before+1 {
+		t.Fatalf("second request did not reach exactly one account: before=%d after=%d", before, len(env.jamPayloads))
+	}
+}
+
+func TestResponsesToolChoiceAutoNotRequired(t *testing.T) {
+	payload := map[string]json.RawMessage{
+		"model":               json.RawMessage(`"test-model"`),
+		"input":               json.RawMessage(`"hi"`),
+		"tools":               json.RawMessage(`[` + testWeatherTool + `]`),
+		"tool_choice":         json.RawMessage(`"auto"`),
+		"parallel_tool_calls": json.RawMessage(`true`),
+		"store":               json.RawMessage(`false`),
+	}
+	converted, _, err := responsesRequestToChat(payload)
+	if err != nil {
+		t.Fatalf("responsesRequestToChat: %v", err)
+	}
+	var chat map[string]json.RawMessage
+	if err := json.Unmarshal(converted, &chat); err != nil {
+		t.Fatalf("decode chat payload: %v", err)
+	}
+	spec, err := extractToolCallingSpec(chat)
+	if err != nil {
+		t.Fatalf("extractToolCallingSpec: %v", err)
+	}
+	if spec == nil || spec.ToolChoice != "auto" || spec.RequireToolCall {
+		t.Fatalf("tool_choice auto was changed: %+v", spec)
+	}
+	instructions := buildToolInstructions(spec)
+	if !strings.Contains(instructions, "Tool choice is auto") || strings.Contains(instructions, "tool_choice is required") {
+		t.Fatalf("unexpected auto instructions: %s", instructions)
+	}
+	history := `[
+		{"role":"user","content":"Weather?"},
+		{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"{\"temp\":22}"}
+	]`
+	prompt, err := buildCapyPromptWithTools(json.RawMessage(history), "", instructions)
+	if err != nil {
+		t.Fatalf("buildCapyPromptWithTools: %v", err)
+	}
+	if strings.Contains(prompt, "IMPORTANT: tool_choice is required") {
+		t.Fatalf("auto prompt contains required instruction: %s", prompt)
+	}
+	protocolIndex := strings.Index(prompt, "Function-calling protocol requested by the user:")
+	toolResultIndex := strings.Index(prompt, "Tool result [call_1] (get_weather):")
+	if protocolIndex < 0 || toolResultIndex < 0 || protocolIndex > toolResultIndex {
+		t.Fatalf("tool instructions must precede tool history: %s", prompt)
+	}
+	if !strings.Contains(prompt, "Do not repeat a function call") {
+		t.Fatalf("missing continuation hint: %s", prompt)
+	}
+}
+
+func TestParseMessageUserTopLevelArray(t *testing.T) {
+	spec := &toolCallingSpec{
+		Tools:             []chatToolDefinition{{Name: "get_weather"}},
+		ToolChoice:        "auto",
+		ParallelToolCalls: true,
+		AllowToolCalls:    true,
+	}
+	cases := []struct {
+		name      string
+		text      string
+		wantCalls int
+	}{
+		{"top-level array", `[{"name":"message_user","arguments":{"state":"working","text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]}"}}]`, 1},
+		{"top-level array function wrapper", `[{"type":"function","function":{"name":"message_user","arguments":"{\"text\":\"{\\\"tool_calls\\\":[{\\\"name\\\":\\\"get_weather\\\",\\\"arguments\\\":{\\\"city\\\":\\\"Shanghai\\\"}}]}\"}"}}]`, 1},
+		{"message_user key", `{"message_user":{"text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]}"}}`, 1},
+		{"tool_use input", `{"type":"tool_use","name":"message_user","input":{"text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]}"}}`, 1},
+		{"function_call key", `{"function_call":{"name":"get_weather","arguments":{"city":"Shanghai"}}}`, 1},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			calls, _, err := parseToolCallsFromText(testCase.text, spec)
+			if err != nil {
+				t.Fatalf("parseToolCallsFromText: %v", err)
+			}
+			if len(calls) != testCase.wantCalls {
+				t.Fatalf("calls = %d, want %d: %+v", len(calls), testCase.wantCalls, calls)
+			}
+		})
+	}
+	noneSpec := *spec
+	noneSpec.ToolChoice = "none"
+	noneSpec.AllowToolCalls = false
+	if _, _, err := parseToolCallsFromText(`[{"name":"message_user","arguments":{"text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{}}]}"}}]`, &noneSpec); err == nil || !strings.Contains(err.Error(), "tool_choice_violation") {
+		t.Fatalf("tool_choice=none wrapper error = %v, want tool_choice_violation", err)
+	}
+	parallelOff := *spec
+	parallelOff.ParallelToolCalls = false
+	if _, _, err := parseToolCallsFromText(`[{"name":"message_user","arguments":{"text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{}},{\"name\":\"get_weather\",\"arguments\":{}}]}"}}]`, &parallelOff); err == nil || !strings.Contains(err.Error(), "parallel_tool_calls_disabled") {
+		t.Fatalf("parallel_tool_calls=false wrapper error = %v, want parallel_tool_calls_disabled", err)
+	}
+}
+
+func TestResponsesToolUnsupportedAccountExcluded(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	env.setAssistantTextForUser("user_1", "I cannot call tools.")
+	body := fmt.Sprintf(`{"model":%q,"input":"Call the weather tool","tools":[%s],"tool_choice":"required","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "model_tools_unsupported") {
+		t.Fatalf("first request status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	for _, account := range env.store.Accounts() {
+		if account.ID != first.ID {
+			continue
+		}
+		if account.ToolCapable == nil || *account.ToolCapable {
+			t.Fatalf("first account should be marked tool-unsupported: %+v", account)
+		}
+		if account.Status != "active" || !account.Enabled {
+			t.Fatalf("tool-unsupported account should stay active for non-tool requests: %+v", account)
+		}
+	}
+	recorder = env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusServiceUnavailable || !strings.Contains(recorder.Body.String(), "no_active_tool_capable_account") {
+		t.Fatalf("second request status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	env.importAccountWithCookie("test-cookie-2")
+	env.setAssistantTextForUser("user_2", `{"tool_calls":[{"name":"get_weather","arguments":{"city":"Shanghai"}}]}`)
+	recorder = env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "get_weather") {
+		t.Fatalf("third request status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestResponsesRetryPreservesToolHistory(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setQuotaUser1(true)
+	env.setAssistantText("It is sunny in Shanghai.")
+	input := `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"Weather?"}]},
+		{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"},
+		{"type":"function_call_output","call_id":"call_1","output":"{\"temp\":22}"}
+	]`
+	body := fmt.Sprintf(`{"model":%q,"input":%s,"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, input, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "It is sunny in Shanghai.") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	payload := env.lastJamPayload()
+	message, _ := payload["message"].(string)
+	for _, expected := range []string{"Assistant tool call [call_1]: get_weather", "Tool result [call_1] (get_weather):", `{"temp":22}`} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("retry prompt missing %q:\n%s", expected, message)
+		}
+	}
+	statusByID := map[string]string{}
+	for _, account := range env.store.Accounts() {
+		statusByID[account.ID] = account.Status
+	}
+	if statusByID[first.ID] != "quota_exhausted" || statusByID[second.ID] != "active" {
+		t.Fatalf("unexpected account statuses: %+v", statusByID)
+	}
+}
+
+func TestResponsesNoProgressTimeout(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setEventMode("hang")
+	oldTimeout, oldPoll := capyNoProgressTimeout, capyPollInterval
+	capyNoProgressTimeout = 150 * time.Millisecond
+	capyPollInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		capyNoProgressTimeout = oldTimeout
+		capyPollInterval = oldPoll
+	})
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusGatewayTimeout || !strings.Contains(recorder.Body.String(), "upstream_timeout") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestResponsesStreamError(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setEventMode("stream_error")
+	oldPoll := capyPollInterval
+	capyPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() { capyPollInterval = oldPoll })
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "upstream_stream_error") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestResponsesAllAccountsQuotaExhausted(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setQuotaUser1(true)
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	for attempt := 0; attempt < 2; attempt++ {
+		recorder := env.proxyRequest("/v1/responses", body)
+		if recorder.Code != http.StatusTooManyRequests || !strings.Contains(recorder.Body.String(), "insufficient_quota") {
+			t.Fatalf("attempt %d status = %d, body = %s", attempt, recorder.Code, recorder.Body.String())
+		}
+	}
+}
+
+func TestResponsesRateLimitCooldown(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	env.importAccountWithCookie("test-cookie-2")
+	env.setRateLimitUser1(true)
+	env.setAssistantText("HELLO")
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "HELLO") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var firstAfter AccountView
+	for _, account := range env.store.Accounts() {
+		if account.ID == first.ID {
+			firstAfter = account
+		}
+	}
+	if firstAfter.CooldownUntil == nil || !firstAfter.CooldownUntil.After(time.Now()) {
+		t.Fatalf("first account should be in cooldown: %+v", firstAfter)
+	}
+	if firstAfter.Status != "active" || !firstAfter.Enabled {
+		t.Fatalf("rate limited account should stay active and enabled: %+v", firstAfter)
+	}
+	before := firstAfter.RequestCount
+	recorder = env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "HELLO") {
+		t.Fatalf("second status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	for _, account := range env.store.Accounts() {
+		if account.ID == first.ID && account.RequestCount != before {
+			t.Fatalf("cooldown account was used again: before=%d after=%d", before, account.RequestCount)
+		}
+	}
+}
+
+func TestResponsesRetryPreservesToolHistoryOnSuspendedAccount(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setSuspendUser1(true)
+	env.setAssistantText("It is sunny in Shanghai.")
+	input := `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"Weather?"}]},
+		{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"},
+		{"type":"function_call_output","call_id":"call_1","output":"{\"temp\":22}"}
+	]`
+	body := fmt.Sprintf(`{"model":%q,"input":%s,"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, input, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "It is sunny in Shanghai.") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	payload := env.lastJamPayload()
+	message, _ := payload["message"].(string)
+	for _, expected := range []string{"Assistant tool call [call_1]: get_weather", "Tool result [call_1] (get_weather):", `{"temp":22}`} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("retry prompt missing %q:\n%s", expected, message)
+		}
+	}
+	statusByID := map[string]string{}
+	for _, account := range env.store.Accounts() {
+		statusByID[account.ID] = account.Status
+	}
+	if statusByID[first.ID] != "banned" || statusByID[second.ID] != "active" {
+		t.Fatalf("unexpected account statuses: %+v", statusByID)
+	}
+}
+
+func TestAllAccountsEmptyResponse(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setEmptyUser1(true)
+	body := fmt.Sprintf(`{"model":%q,"input":"hi","store":false}`, testAdsModel)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "empty_upstream_response") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestResponsesPaymentRequiredMarksQuotaExhausted(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setPaymentRequiredUser1(true)
+	env.setAssistantText("It is sunny in Shanghai.")
+	input := `[
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"Weather?"}]},
+		{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Shanghai\"}"},
+		{"type":"function_call_output","call_id":"call_1","output":"{\"temp\":22}"}
+	]`
+	body := fmt.Sprintf(`{"model":%q,"input":%s,"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, input, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "It is sunny in Shanghai.") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	payload := env.lastJamPayload()
+	message, _ := payload["message"].(string)
+	for _, expected := range []string{"Assistant tool call [call_1]: get_weather", "Tool result [call_1] (get_weather):", `{"temp":22}`} {
+		if !strings.Contains(message, expected) {
+			t.Fatalf("retry prompt missing %q:\n%s", expected, message)
+		}
+	}
+	statusByID := map[string]string{}
+	enabledByID := map[string]bool{}
+	for _, account := range env.store.Accounts() {
+		statusByID[account.ID] = account.Status
+		enabledByID[account.ID] = account.Enabled
+	}
+	if statusByID[first.ID] != "quota_exhausted" || enabledByID[first.ID] {
+		t.Fatalf("first account = status %q enabled %v, want quota_exhausted and disabled", statusByID[first.ID], enabledByID[first.ID])
+	}
+	if statusByID[second.ID] != "active" || !enabledByID[second.ID] {
+		t.Fatalf("second account = status %q enabled %v, want active and enabled", statusByID[second.ID], enabledByID[second.ID])
+	}
+}
+
+func TestResponsesMessageUserTopLevelArray(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setAssistantText(`[{"name":"message_user","arguments":{"state":"working","text":"{\"tool_calls\":[{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Shanghai\"}}]}"}}]`)
+	body := fmt.Sprintf(`{"model":%q,"input":"Weather?","tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "tool_call_unknown_tool") {
+		t.Fatalf("message_user wrapper was treated as unknown tool: %s", recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"name":"get_weather"`) {
+		t.Fatalf("message_user wrapper did not unwrap get_weather: %s", recorder.Body.String())
+	}
+}
+
+func TestUnknownToolLogsRawResponse(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setAssistantText(`{"tool_calls":[{"name":"unknown_tool","arguments":{}}]}`)
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	body := fmt.Sprintf(`{"model":%q,"input":"Weather?","tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "tool_call_unknown_tool") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "tool_call_unknown_tool") || !strings.Contains(logText, "raw_upstream_response=") || !strings.Contains(logText, "unknown_tool") {
+		t.Fatalf("unknown tool log missing raw response: %s", logText)
 	}
 }

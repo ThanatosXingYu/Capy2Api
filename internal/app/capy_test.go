@@ -29,18 +29,21 @@ type fakeCapyEnv struct {
 	proxy   *Proxy
 	handler *API
 
-	mu            sync.Mutex
-	jamPayloads   []map[string]any
-	eventMode     string
-	assistantText string
-	suspendUser1  bool
-	quotaUser1    bool
-	emptyUser1    bool
+	mu                   sync.Mutex
+	jamPayloads          []map[string]any
+	eventMode            string
+	assistantText        string
+	assistantTextByUser  map[string]string
+	suspendUser1         bool
+	quotaUser1           bool
+	paymentRequiredUser1 bool
+	rateLimitUser1       bool
+	emptyUser1           bool
 }
 
 func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 	t.Helper()
-	env := &fakeCapyEnv{t: t, eventMode: "ok"}
+	env := &fakeCapyEnv{t: t, eventMode: "ok", assistantTextByUser: map[string]string{}}
 
 	clerkMux := http.NewServeMux()
 	clerkMux.HandleFunc("/v1/client", func(w http.ResponseWriter, r *http.Request) {
@@ -137,6 +140,8 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		env.mu.Lock()
 		suspend := env.suspendUser1
 		quota := env.quotaUser1
+		paymentRequired := env.paymentRequiredUser1
+		rateLimit := env.rateLimitUser1
 		env.mu.Unlock()
 		if suspend && fakeJWTSubject(r) == "user_1" {
 			writeJSON(w, http.StatusForbidden, map[string]any{"code": "capy/AccountSuspended", "message": "Account suspended"})
@@ -144,6 +149,14 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		}
 		if quota && fakeJWTSubject(r) == "user_1" {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": "capy/InsufficientCredits", "message": "Not enough credits"})
+			return
+		}
+		if paymentRequired && fakeJWTSubject(r) == "user_1" {
+			writeJSON(w, http.StatusPaymentRequired, map[string]any{"code": "capy/InsufficientCredits", "message": "Payment required"})
+			return
+		}
+		if rateLimit && fakeJWTSubject(r) == "user_1" {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": "capy/RateLimitExceeded", "message": "Rate limit exceeded"})
 			return
 		}
 		var payload map[string]any
@@ -165,7 +178,13 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		mode := env.eventMode
 		assistantText := env.assistantText
 		emptyUser1 := env.emptyUser1
+		subject := fakeJWTSubject(r)
+		perUserText, hasPerUserText := env.assistantTextByUser[subject]
 		env.mu.Unlock()
+		if mode == "stream_error" {
+			http.Error(w, "unexpected EOF", http.StatusBadGateway)
+			return
+		}
 		items := []any{
 			map[string]any{
 				"id": "evt_1", "jamId": "jam_1", "kind": "message", "state": "promoted",
@@ -173,6 +192,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			},
 		}
 		switch mode {
+		case "hang":
 		case "insufficient_credits", "region_unsupported", "model_rejected", "context_length":
 			code := "insufficient_credits"
 			message := "Not enough credits"
@@ -226,6 +246,9 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			if assistantText != "" {
 				text = assistantText
 			}
+			if hasPerUserText {
+				text = perUserText
+			}
 			items = append(items, map[string]any{
 				"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
 				"payload": map[string]any{
@@ -244,6 +267,13 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 	})
 	apiMux.HandleFunc("/app/orgs/org_1/jams/jam_1", func(w http.ResponseWriter, r *http.Request) {
+		env.mu.Lock()
+		mode := env.eventMode
+		env.mu.Unlock()
+		if mode == "hang" {
+			writeJSON(w, http.StatusOK, map[string]any{"id": "jam_1", "status": "running", "runStatus": "running"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": "jam_1", "status": "idle", "runStatus": "idle"})
 	})
 	apiMux.HandleFunc("/app/orgs/org_1/jams/jam_1/interrupt", func(w http.ResponseWriter, r *http.Request) {
@@ -324,6 +354,12 @@ func (e *fakeCapyEnv) setAssistantText(text string) {
 	e.mu.Unlock()
 }
 
+func (e *fakeCapyEnv) setAssistantTextForUser(userID, text string) {
+	e.mu.Lock()
+	e.assistantTextByUser[userID] = text
+	e.mu.Unlock()
+}
+
 func (e *fakeCapyEnv) setSuspendUser1(suspend bool) {
 	e.mu.Lock()
 	e.suspendUser1 = suspend
@@ -333,6 +369,18 @@ func (e *fakeCapyEnv) setSuspendUser1(suspend bool) {
 func (e *fakeCapyEnv) setQuotaUser1(quota bool) {
 	e.mu.Lock()
 	e.quotaUser1 = quota
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setRateLimitUser1(rateLimit bool) {
+	e.mu.Lock()
+	e.rateLimitUser1 = rateLimit
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setPaymentRequiredUser1(paymentRequired bool) {
+	e.mu.Lock()
+	e.paymentRequiredUser1 = paymentRequired
 	e.mu.Unlock()
 }
 
@@ -830,6 +878,14 @@ func TestProxyResponsesAndErrorMapping(t *testing.T) {
 		{"model_rejected", http.StatusBadRequest, "model_not_found"},
 	}
 	for _, testCase := range cases {
+		for _, account := range env.store.Accounts() {
+			_, _ = env.store.UpdateAccount(account.ID, func(stored *Account) error {
+				stored.Enabled = true
+				stored.Status = "active"
+				stored.LastError = ""
+				return nil
+			})
+		}
 		env.setEventMode(testCase.mode)
 		errorRecorder := env.proxyRequest("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, testAdsModel))
 		if errorRecorder.Code != testCase.status {
@@ -843,6 +899,13 @@ func TestProxyResponsesAndErrorMapping(t *testing.T) {
 		_ = json.Unmarshal(errorRecorder.Body.Bytes(), &errorBody)
 		if errorBody.Error.Code != testCase.code {
 			t.Fatalf("%s error code = %q, want %q", testCase.mode, errorBody.Error.Code, testCase.code)
+		}
+		if testCase.mode == "insufficient_credits" {
+			for _, account := range env.store.Accounts() {
+				if account.Status != "quota_exhausted" || account.Enabled {
+					t.Fatalf("insufficient_credits account = %+v, want quota_exhausted and disabled", account)
+				}
+			}
 		}
 	}
 

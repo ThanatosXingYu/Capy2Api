@@ -208,28 +208,32 @@ type Account struct {
 	LastUsedAt     *time.Time      `json:"last_used_at,omitempty"`
 	LastError      string          `json:"last_error,omitempty"`
 	ConsecutiveErr int             `json:"consecutive_errors,omitempty"`
+	ToolCapable    *bool           `json:"tool_capable,omitempty"`
+	CooldownUntil  *time.Time      `json:"cooldown_until,omitempty"`
 }
 
 type AccountView struct {
-	ID           string       `json:"id"`
-	Name         string       `json:"name"`
-	Note         string       `json:"note"`
-	Status       string       `json:"status"`
-	Enabled      bool         `json:"enabled"`
-	User         UserInfo     `json:"user"`
-	OrgID        string       `json:"org_id,omitempty"`
-	Models       []CapyModel  `json:"models"`
-	Devices      []CapyDevice `json:"devices"`
-	Billing      *CapyBilling `json:"billing,omitempty"`
-	Usage        *CapyUsage   `json:"usage,omitempty"`
-	RequestCount int64        `json:"request_count"`
-	InputTokens  int64        `json:"input_tokens"`
-	OutputTokens int64        `json:"output_tokens"`
-	CreatedAt    time.Time    `json:"created_at"`
-	UpdatedAt    time.Time    `json:"updated_at"`
-	LastSyncAt   *time.Time   `json:"last_sync_at,omitempty"`
-	LastUsedAt   *time.Time   `json:"last_used_at,omitempty"`
-	LastError    string       `json:"last_error,omitempty"`
+	ID            string       `json:"id"`
+	Name          string       `json:"name"`
+	Note          string       `json:"note"`
+	Status        string       `json:"status"`
+	Enabled       bool         `json:"enabled"`
+	User          UserInfo     `json:"user"`
+	OrgID         string       `json:"org_id,omitempty"`
+	Models        []CapyModel  `json:"models"`
+	Devices       []CapyDevice `json:"devices"`
+	Billing       *CapyBilling `json:"billing,omitempty"`
+	Usage         *CapyUsage   `json:"usage,omitempty"`
+	RequestCount  int64        `json:"request_count"`
+	InputTokens   int64        `json:"input_tokens"`
+	OutputTokens  int64        `json:"output_tokens"`
+	CreatedAt     time.Time    `json:"created_at"`
+	UpdatedAt     time.Time    `json:"updated_at"`
+	LastSyncAt    *time.Time   `json:"last_sync_at,omitempty"`
+	LastUsedAt    *time.Time   `json:"last_used_at,omitempty"`
+	LastError     string       `json:"last_error,omitempty"`
+	ToolCapable   *bool        `json:"tool_capable,omitempty"`
+	CooldownUntil *time.Time   `json:"cooldown_until,omitempty"`
 }
 
 func (a Account) View() AccountView {
@@ -247,6 +251,7 @@ func (a Account) View() AccountView {
 		RequestCount: a.RequestCount, InputTokens: a.InputTokens, OutputTokens: a.OutputTokens,
 		CreatedAt: a.CreatedAt, UpdatedAt: a.UpdatedAt, LastSyncAt: a.LastSyncAt,
 		LastUsedAt: a.LastUsedAt, LastError: a.LastError,
+		ToolCapable: a.ToolCapable, CooldownUntil: a.CooldownUntil,
 	}
 }
 

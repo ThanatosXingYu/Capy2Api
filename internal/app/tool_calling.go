@@ -158,7 +158,9 @@ Function-calling rules:
 - Do not wrap the JSON in markdown code fences.
 - Do not include any text before or after the JSON when calling functions.
 - To call multiple functions in parallel, include multiple objects in "tool_calls".
-- Do not use Capy built-in tools for this request; only return the JSON object so the API client can execute the requested function.
+- Never call Capy built-in tools such as message_user or end_turn. Only the functions listed in "Available functions" are valid.
+- Never repeat a function call that already has a matching tool result with the same name and arguments in the conversation.
+- If the latest message is a tool result, use it to answer the user's request. Only call another function if it is genuinely required.
 - If no function is needed, answer normally in plain text.
 `)
 	switch spec.ToolChoice {
@@ -210,6 +212,9 @@ func parseToolCallsFromTextDepth(text string, spec *toolCallingSpec, depth int) 
 					return nil, "", err
 				}
 				if len(calls) > 0 {
+					if err := validateToolCalls(calls, spec); err != nil {
+						return nil, "", err
+					}
 					return calls, remaining, nil
 				}
 				return nil, remaining, nil
@@ -222,23 +227,8 @@ func parseToolCallsFromTextDepth(text string, spec *toolCallingSpec, depth int) 
 		if !isToolCall || len(calls) == 0 {
 			continue
 		}
-		if !spec.ParallelToolCalls && len(calls) > 1 {
-			return nil, "", &toolCallProtocolError{Status: http.StatusBadGateway, Code: "parallel_tool_calls_disabled", Message: "model returned multiple tool calls while parallel_tool_calls is false"}
-		}
-		if spec.ToolChoice == "none" {
-			return nil, "", &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_choice_violation", Message: "model returned a tool call while tool_choice is none"}
-		}
-		if spec.ToolChoiceName != "" {
-			matched := false
-			for _, call := range calls {
-				if call.Function.Name == spec.ToolChoiceName {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return nil, "", &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_choice_violation", Message: "model did not call the required tool " + spec.ToolChoiceName}
-			}
+		if err := validateToolCalls(calls, spec); err != nil {
+			return nil, "", err
 		}
 		remaining := strings.TrimSpace(strings.Replace(trimmed, candidate, "", 1))
 		remaining = strings.TrimSpace(strings.Trim(remaining, "`"))
@@ -247,56 +237,153 @@ func parseToolCallsFromTextDepth(text string, spec *toolCallingSpec, depth int) 
 	return nil, text, nil
 }
 
-func parseCapyBuiltinWrappedToolCalls(value any, spec *toolCallingSpec, depth int) ([]chatToolCall, string, bool, error) {
-	object, ok := value.(map[string]any)
-	if !ok {
-		return nil, "", false, nil
+func validateToolCalls(calls []chatToolCall, spec *toolCallingSpec) error {
+	if len(calls) == 0 {
+		return nil
 	}
-	if rawCalls, exists := object["tool_calls"]; exists {
-		items, ok := rawCalls.([]any)
-		if !ok {
-			return nil, "", false, nil
+	if !spec.ParallelToolCalls && len(calls) > 1 {
+		return &toolCallProtocolError{Status: http.StatusBadGateway, Code: "parallel_tool_calls_disabled", Message: "model returned multiple tool calls while parallel_tool_calls is false"}
+	}
+	if spec.ToolChoice == "none" {
+		return &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_choice_violation", Message: "model returned a tool call while tool_choice is none"}
+	}
+	if spec.ToolChoiceName != "" {
+		matched := false
+		for _, call := range calls {
+			if call.Function.Name == spec.ToolChoiceName {
+				matched = true
+				break
+			}
 		}
-		hasMessageUser := false
-		calls := make([]chatToolCall, 0, len(items))
-		remainingParts := make([]string, 0, len(items))
-		for _, item := range items {
-			if text, isMessageUser := capyMessageUserText(item); isMessageUser {
-				hasMessageUser = true
-				if strings.TrimSpace(text) != "" {
-					innerCalls, innerRemaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
-					if err != nil {
-						return nil, "", true, err
-					}
-					calls = append(calls, innerCalls...)
-					if strings.TrimSpace(innerRemaining) != "" {
-						remainingParts = append(remainingParts, innerRemaining)
-					}
+		if !matched {
+			return &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_choice_violation", Message: "model did not call the required tool " + spec.ToolChoiceName}
+		}
+	}
+	return nil
+}
+
+func normalizeToolCallItems(raw any) ([]any, bool) {
+	switch typed := raw.(type) {
+	case []any:
+		return typed, true
+	case map[string]any:
+		return []any{typed}, true
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			return nil, false
+		}
+		var decoded any
+		if json.Unmarshal([]byte(trimmed), &decoded) != nil {
+			return nil, false
+		}
+		return normalizeToolCallItems(decoded)
+	default:
+		return nil, false
+	}
+}
+
+func containsMessageUser(items []any) bool {
+	for _, item := range items {
+		if _, ok := capyMessageUserText(item); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func parseWrappedToolCallItems(items []any, spec *toolCallingSpec, depth int) ([]chatToolCall, string, error) {
+	calls := make([]chatToolCall, 0, len(items))
+	remainingParts := make([]string, 0, len(items))
+	for _, item := range items {
+		if text, isMessageUser := capyMessageUserText(item); isMessageUser {
+			if strings.TrimSpace(text) != "" {
+				innerCalls, innerRemaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+				if err != nil {
+					return nil, "", err
 				}
-				continue
+				calls = append(calls, innerCalls...)
+				if strings.TrimSpace(innerRemaining) != "" {
+					remainingParts = append(remainingParts, innerRemaining)
+				}
 			}
-			call, err := parseToolCallItem(item, spec)
-			if err != nil {
-				return nil, "", true, err
-			}
-			calls = append(calls, call)
+			continue
 		}
-		if !hasMessageUser {
+		call, err := parseToolCallItem(item, spec)
+		if err != nil {
+			return nil, "", err
+		}
+		calls = append(calls, call)
+	}
+	return calls, strings.Join(remainingParts, "\n"), nil
+}
+
+func parseCapyBuiltinWrappedToolCalls(value any, spec *toolCallingSpec, depth int) ([]chatToolCall, string, bool, error) {
+	switch typed := value.(type) {
+	case []any:
+		if !containsMessageUser(typed) {
 			return nil, "", false, nil
 		}
-		return calls, strings.Join(remainingParts, "\n"), true, nil
-	}
-	if text, isMessageUser := capyMessageUserText(object); isMessageUser {
-		if strings.TrimSpace(text) == "" {
-			return nil, "", true, nil
-		}
-		calls, remaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+		calls, remaining, err := parseWrappedToolCallItems(typed, spec, depth)
 		if err != nil {
 			return nil, "", true, err
 		}
 		return calls, remaining, true, nil
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" || depth >= 4 {
+			return nil, "", false, nil
+		}
+		var nested any
+		if json.Unmarshal([]byte(trimmed), &nested) != nil {
+			return nil, "", false, nil
+		}
+		if _, isString := nested.(string); isString {
+			return nil, "", false, nil
+		}
+		return parseCapyBuiltinWrappedToolCalls(nested, spec, depth+1)
+	case map[string]any:
+		for _, key := range []string{"tool_calls", "function_call"} {
+			rawCalls, exists := typed[key]
+			if !exists {
+				continue
+			}
+			items, ok := normalizeToolCallItems(rawCalls)
+			if !ok || !containsMessageUser(items) {
+				return nil, "", false, nil
+			}
+			calls, remaining, err := parseWrappedToolCallItems(items, spec, depth)
+			if err != nil {
+				return nil, "", true, err
+			}
+			return calls, remaining, true, nil
+		}
+		if rawMessageUser, exists := typed["message_user"]; exists {
+			item := map[string]any{"name": "message_user", "arguments": rawMessageUser}
+			text, _ := capyMessageUserText(item)
+			if strings.TrimSpace(text) == "" {
+				return nil, "", true, nil
+			}
+			calls, remaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+			if err != nil {
+				return nil, "", true, err
+			}
+			return calls, remaining, true, nil
+		}
+		if text, isMessageUser := capyMessageUserText(typed); isMessageUser {
+			if strings.TrimSpace(text) == "" {
+				return nil, "", true, nil
+			}
+			calls, remaining, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+			if err != nil {
+				return nil, "", true, err
+			}
+			return calls, remaining, true, nil
+		}
+		return nil, "", false, nil
+	default:
+		return nil, "", false, nil
 	}
-	return nil, "", false, nil
 }
 
 func capyMessageUserText(item any) (string, bool) {
@@ -310,29 +397,59 @@ func capyMessageUserText(item any) (string, bool) {
 		name, _ = function["name"].(string)
 		rawArguments = function["arguments"]
 	} else {
-		name, _ = object["name"].(string)
-		rawArguments = object["arguments"]
+		for _, key := range []string{"name", "toolName", "tool_name"} {
+			if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+				name = value
+				break
+			}
+		}
+		for _, key := range []string{"arguments", "input", "args", "parameters"} {
+			if value, exists := object[key]; exists {
+				rawArguments = value
+				break
+			}
+		}
+	}
+	if rawArguments == nil {
+		for _, key := range []string{"input", "args", "parameters"} {
+			if value, exists := object[key]; exists {
+				rawArguments = value
+				break
+			}
+		}
 	}
 	if !strings.EqualFold(strings.TrimSpace(name), "message_user") {
 		return "", false
 	}
 	arguments := map[string]any{}
+	text := ""
 	switch typed := rawArguments.(type) {
 	case map[string]any:
 		arguments = typed
 	case string:
-		if strings.TrimSpace(typed) != "" {
-			_ = json.Unmarshal([]byte(typed), &arguments)
+		trimmed := strings.TrimSpace(typed)
+		if trimmed != "" {
+			if err := json.Unmarshal([]byte(trimmed), &arguments); err != nil {
+				text = typed
+			}
 		}
 	}
-	text := ""
-	if value, exists := arguments["text"]; exists {
-		switch typed := value.(type) {
-		case string:
-			text = typed
-		default:
-			if encoded, err := json.Marshal(typed); err == nil {
-				text = string(encoded)
+	if text == "" {
+		for _, key := range []string{"text", "message", "content"} {
+			value, exists := arguments[key]
+			if !exists {
+				continue
+			}
+			switch typed := value.(type) {
+			case string:
+				text = typed
+			default:
+				if encoded, err := json.Marshal(typed); err == nil {
+					text = string(encoded)
+				}
+			}
+			if text != "" {
+				break
 			}
 		}
 	}
@@ -425,9 +542,24 @@ func normalizeToolCalls(value any, spec *toolCallingSpec) ([]chatToolCall, bool,
 	switch typed := value.(type) {
 	case map[string]any:
 		if rawCalls, exists := typed["tool_calls"]; exists {
-			items, ok := rawCalls.([]any)
+			items, ok := normalizeToolCallItems(rawCalls)
 			if !ok {
 				return nil, true, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "tool_calls must be an array"}
+			}
+			calls := make([]chatToolCall, 0, len(items))
+			for _, item := range items {
+				call, err := parseToolCallItem(item, spec)
+				if err != nil {
+					return nil, true, err
+				}
+				calls = append(calls, call)
+			}
+			return calls, true, nil
+		}
+		if rawCall, exists := typed["function_call"]; exists {
+			items, ok := normalizeToolCallItems(rawCall)
+			if !ok {
+				return nil, true, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "function_call must be an object or array"}
 			}
 			calls := make([]chatToolCall, 0, len(items))
 			for _, item := range items {

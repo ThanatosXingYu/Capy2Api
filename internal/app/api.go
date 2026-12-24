@@ -414,9 +414,13 @@ func (a *API) HandleAccountUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		if request.Enabled != nil {
 			account.Enabled = *request.Enabled
-			if *request.Enabled && (account.Status == "paused" || account.Status == "error") {
-				account.Status = "active"
-				account.LastError = ""
+			if *request.Enabled {
+				if account.Status == "paused" || account.Status == "error" || account.Status == "quota_exhausted" {
+					account.Status = "active"
+					account.LastError = ""
+				}
+				account.CooldownUntil = nil
+				account.ToolCapable = nil
 			}
 			if !*request.Enabled && !isBannedAccount(*account) {
 				account.Status = "paused"

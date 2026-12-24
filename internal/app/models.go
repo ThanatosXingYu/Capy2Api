@@ -203,6 +203,9 @@ func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey
 		if !accountView.Enabled || accountView.Status != "active" || strings.TrimSpace(accountView.OrgID) == "" {
 			continue
 		}
+		if accountView.CooldownUntil != nil && accountView.CooldownUntil.After(time.Now()) {
+			continue
+		}
 		account, _, _, err := r.store.Account(accountView.ID)
 		if err != nil {
 			continue
