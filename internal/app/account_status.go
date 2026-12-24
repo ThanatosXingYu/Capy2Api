@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"errors"
+	"net"
+	"net/http"
 	"strings"
 )
 
@@ -31,6 +34,50 @@ func accountStatusForError(err error) string {
 		return "banned"
 	}
 	return "error"
+}
+
+func isTransientSyncError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var apiErr *capyAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"connection refused", "proxyconnect", "no such host", "i/o timeout", "timeout",
+		"connection reset", "broken pipe", "unexpected eof", "eof", "tls handshake",
+		"server misbehaving", "network is unreachable", "temporary failure", "proxy",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func applyAccountSyncError(store *Store, accountID string, err error) AccountView {
+	if err == nil {
+		return AccountView{}
+	}
+	view, _ := store.UpdateAccount(accountID, func(account *Account) error {
+		if isTransientSyncError(err) {
+			account.LastError = err.Error()
+			return nil
+		}
+		account.Status = accountStatusForError(err)
+		account.LastError = err.Error()
+		return nil
+	})
+	return view
 }
 
 func accountViewIsBanned(account AccountView) bool {

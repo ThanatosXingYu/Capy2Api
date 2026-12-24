@@ -120,11 +120,7 @@ func (s *RegistrationService) importClientCookie(ctx context.Context, email, pas
 	}
 	synced, syncErr := s.capy.Sync(ctx, view.ID)
 	if syncErr != nil {
-		view, _ = s.store.UpdateAccount(view.ID, func(stored *Account) error {
-			stored.Status = accountStatusForError(syncErr)
-			stored.LastError = syncErr.Error()
-			return nil
-		})
+		view = applyAccountSyncError(s.store, view.ID, syncErr)
 		return view, fmt.Errorf("账号已保存但同步失败: %w", syncErr)
 	}
 	return synced, nil

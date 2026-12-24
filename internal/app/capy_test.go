@@ -1051,3 +1051,27 @@ func TestResponsesCompatAndReleaseHelpers(t *testing.T) {
 		t.Fatalf("releaseAPIURL non-github = %q", got)
 	}
 }
+
+func TestTransientSyncErrorKeepsAccountActive(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	view := env.importAccount()
+	applyAccountSyncError(env.store, view.ID, fmt.Errorf("proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"))
+	account, _, _, err := env.store.Account(view.ID)
+	if err != nil {
+		t.Fatalf("account: %v", err)
+	}
+	if account.Status != "active" || !account.Enabled {
+		t.Fatalf("transient sync error changed account state: status=%q enabled=%v", account.Status, account.Enabled)
+	}
+	if !strings.Contains(account.LastError, "connection refused") {
+		t.Fatalf("transient sync error was not recorded: %q", account.LastError)
+	}
+	applyAccountSyncError(env.store, view.ID, &capyAPIError{Status: http.StatusForbidden, Code: "capy/AccountSuspended", Message: "Account suspended"})
+	account, _, _, err = env.store.Account(view.ID)
+	if err != nil {
+		t.Fatalf("account after suspended: %v", err)
+	}
+	if account.Status != "banned" {
+		t.Fatalf("suspended sync error status = %q, want banned", account.Status)
+	}
+}

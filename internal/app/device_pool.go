@@ -20,7 +20,7 @@ import (
 const (
 	devicePoolLabel          = "capy2api.device-pool"
 	devicePoolAccountLabel   = "capy2api.account-id"
-	devicePoolReconcileEvery = 10 * time.Second
+	devicePoolReconcileEvery = 5 * time.Second
 	devicePoolSyncFreshEvery = 15 * time.Second
 	devicePoolSyncIdleEvery  = 60 * time.Second
 )
@@ -350,6 +350,28 @@ func (p *DevicePool) removeManagedContainer(ctx context.Context, container docke
 	}
 	p.forgetAccount(accountID)
 	log.Printf("device pool removed container %s (%s)", deviceContainerDisplayName(container), reason)
+	p.Trigger()
+}
+
+func deviceProxyURL(proxy string) string {
+	trimmed := strings.TrimSpace(proxy)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return trimmed
+	}
+	if port := parsed.Port(); port != "" {
+		parsed.Host = "host.docker.internal:" + port
+	} else {
+		parsed.Host = "host.docker.internal"
+	}
+	return parsed.String()
 }
 
 func (p *DevicePool) reconcile() {
@@ -480,23 +502,35 @@ func (p *DevicePool) reconcile() {
 	}
 
 	for _, account := range target {
-		if container, ok := existing[account.ID]; ok {
+		container, hasExisting := existing[account.ID]
+		if hasExisting {
 			state := container.State
-			running := state == "running"
-			if state != "running" && state != "restarting" {
-				if err := p.docker.startContainer(ctx, container.ID); err != nil {
-					log.Printf("device pool start container %s: %v", container.ID, err)
-				} else {
-					state = "running"
-					running = true
+			if state == "restarting" {
+				p.removeManagedContainer(ctx, container, false, "container restarting")
+				delete(existing, account.ID)
+				hasExisting = false
+			} else {
+				running := state == "running"
+				if !running {
+					if err := p.docker.startContainer(ctx, container.ID); err != nil {
+						log.Printf("device pool start container %s: %v", container.ID, err)
+						p.removeManagedContainer(ctx, container, false, "container failed to start")
+						delete(existing, account.ID)
+						hasExisting = false
+					} else {
+						state = "running"
+						running = true
+					}
+				}
+				if hasExisting {
+					status.Containers = append(status.Containers, DevicePoolContainer{
+						AccountID: account.ID, AccountName: account.Name, Email: account.User.Email,
+						ContainerID: container.ID, Name: deviceContainerDisplayName(container),
+						Image: container.Image, State: state, Status: container.Status, Running: running,
+					})
+					continue
 				}
 			}
-			status.Containers = append(status.Containers, DevicePoolContainer{
-				AccountID: account.ID, AccountName: account.Name, Email: account.User.Email,
-				ContainerID: container.ID, Name: deviceContainerDisplayName(container),
-				Image: container.Image, State: state, Status: container.Status, Running: running,
-			})
-			continue
 		}
 		email := strings.TrimSpace(account.User.Email)
 		password, err := p.store.AccountLoginPassword(account.ID)
@@ -515,8 +549,15 @@ func (p *DevicePool) reconcile() {
 			"CAPY_CDP_PORT=9234",
 			"TZ=Asia/Shanghai",
 		}
-		if proxy, err := p.store.AccountProxy(account.ID); err == nil && strings.TrimSpace(proxy) != "" {
-			env = append(env, "CAPY_PROXY="+strings.TrimSpace(proxy))
+		proxy := ""
+		if accountProxy, err := p.store.AccountProxy(account.ID); err == nil {
+			proxy = strings.TrimSpace(accountProxy)
+		}
+		if proxy == "" {
+			proxy = strings.TrimSpace(snapshot.ProxyURL)
+		}
+		if proxy != "" {
+			env = append(env, "CAPY_PROXY="+deviceProxyURL(proxy))
 		}
 		containerID, err := p.docker.createContainer(ctx, deviceContainerName(account.ID), image, env, account.ID, volume)
 		if err != nil {

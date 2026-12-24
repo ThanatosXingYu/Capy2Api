@@ -95,6 +95,56 @@ let state = await waitFor(async () => {
   return value && (value.url || value.text) ? value : null;
 }, 60000, 500, 'Capy client page');
 
+async function waitForSelector(selectors, timeoutMs, label) {
+  return await waitFor(async () => {
+    const selector = await evalJs(`(() => {
+      const selectors = ${JSON.stringify(selectors)};
+      for (const selector of selectors) {
+        if (document.querySelector(selector)) return selector;
+      }
+      return "";
+    })()`);
+    return selector || null;
+  }, timeoutMs, 500, label);
+}
+
+async function fillInput(selector, text) {
+  await evalJs(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+  await send('Input.insertText', { text });
+  await evalJs(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    if (!input.value) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(input, ${JSON.stringify(text)});
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    return true;
+  })()`);
+}
+
+async function submitForm(selector) {
+  return await evalJs(`(() => {
+    const input = document.querySelector(${JSON.stringify(selector)});
+    const form = input && input.closest('form');
+    if (form) {
+      form.requestSubmit();
+      return true;
+    }
+    const button = Array.from(document.querySelectorAll('button')).find((b) => b.type === 'submit' || /continue|next|sign in/i.test(b.innerText || ''));
+    if (button) {
+      button.click();
+      return true;
+    }
+    return false;
+  })()`);
+}
+
+async function pressEnter() {
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+}
+
 if (needsSignIn(state)) {
   if (!email || !password) {
     throw new Error('Capy device is signed out; set CAPY_EMAIL and CAPY_PASSWORD for the device service');
@@ -105,14 +155,19 @@ if (needsSignIn(state)) {
     if (target) target.click();
     return true;
   })()`);
-  await waitFor(async () => await evalJs('!!document.querySelector("#sign-in-email")'), 30000, 300, 'email input');
-  await evalJs('document.querySelector("#sign-in-email").focus()');
-  await send('Input.insertText', { text: email });
-  await evalJs('Array.from(document.querySelectorAll("button")).find((b) => b.type === "submit").click()');
-  await waitFor(async () => await evalJs('!!document.querySelector("#sign-in-password")'), 30000, 300, 'password input');
-  await evalJs('document.querySelector("#sign-in-password").focus()');
-  await send('Input.insertText', { text: password });
-  await evalJs('Array.from(document.querySelectorAll("button")).find((b) => b.type === "submit").click()');
+  const emailSelector = await waitForSelector(['#sign-in-email', 'input[type="email"]', 'input[name="email"]'], 30000, 'email input');
+  await fillInput(emailSelector, email);
+  await submitForm(emailSelector);
+  let passwordSelector = null;
+  try {
+    passwordSelector = await waitForSelector(['#sign-in-password', 'input[type="password"]', 'input[name="password"]'], 15000, 'password input');
+  } catch (error) {
+    await evalJs(`document.querySelector(${JSON.stringify(emailSelector)}).focus()`);
+    await pressEnter();
+    passwordSelector = await waitForSelector(['#sign-in-password', 'input[type="password"]', 'input[name="password"]'], 45000, 'password input');
+  }
+  await fillInput(passwordSelector, password);
+  await submitForm(passwordSelector);
   await waitFor(async () => {
     const next = await pageState();
     return next && !needsSignIn(next) && (next.url.includes('capy://app/') || next.text.length > 0);

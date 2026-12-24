@@ -189,8 +189,8 @@ func TestDevicePoolReconcileStartsPoolAndSwitchesBannedAccount(t *testing.T) {
 	if !strings.Contains(strings.Join(managed[first.ID].env, "\n"), "CAPY_CDP_PORT=9234") {
 		t.Fatalf("container env missing cdp port: %+v", managed[first.ID].env)
 	}
-	if !strings.Contains(strings.Join(managed[first.ID].env, "\n"), "CAPY_PROXY=http://127.0.0.1:8888") {
-		t.Fatalf("container env missing account proxy: %+v", managed[first.ID].env)
+	if !strings.Contains(strings.Join(managed[first.ID].env, "\n"), "CAPY_PROXY=http://host.docker.internal:8888") {
+		t.Fatalf("container env missing translated account proxy: %+v", managed[first.ID].env)
 	}
 	if !docker.volumes[deviceVolumeName(first.ID)] || !docker.volumes[deviceVolumeName(second.ID)] {
 		t.Fatalf("volumes were not created: %+v", docker.volumes)
@@ -258,4 +258,97 @@ func TestDevicePoolReconcileStartsPoolAndSwitchesBannedAccount(t *testing.T) {
 
 func boolPointer(value bool) *bool {
 	return &value
+}
+
+func TestDeviceProxyURL(t *testing.T) {
+	cases := map[string]string{
+		"http://127.0.0.1:7897":            "http://host.docker.internal:7897",
+		"http://localhost:7897":            "http://host.docker.internal:7897",
+		"http://[::1]:7897":                "http://host.docker.internal:7897",
+		"http://host.docker.internal:7897": "http://host.docker.internal:7897",
+		"socks5://127.0.0.1:1080":          "socks5://host.docker.internal:1080",
+		"":                                 "",
+	}
+	for input, want := range cases {
+		if got := deviceProxyURL(input); got != want {
+			t.Fatalf("deviceProxyURL(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestDevicePoolReplacesMissingAndRestartingContainers(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	updated := env.config.Snapshot().Config
+	updated.DevicePoolEnabled = boolPointer(true)
+	updated.DevicePoolSize = 3
+	updated.DeviceImage = "capy2api-device:latest"
+	if err := env.config.Update(updated); err != nil {
+		t.Fatalf("config update: %v", err)
+	}
+	for _, email := range []string{"one@example.com", "two@example.com", "three@example.com", "four@example.com"} {
+		importPoolAccount(t, env, email, "pass-"+email, "active")
+	}
+	docker, server := newFakeDocker(t)
+	t.Setenv("DOCKER_HOST", server.URL)
+	pool := NewDevicePool(env.config, env.store, env.capy)
+	pool.reconcile()
+	status := pool.Status()
+	if len(status.Containers) != 3 {
+		t.Fatalf("initial containers = %d, want 3", len(status.Containers))
+	}
+	initialCreates := docker.creates
+	docker.mu.Lock()
+	removed := docker.containers[0]
+	docker.containers = docker.containers[1:]
+	docker.mu.Unlock()
+	pool.reconcile()
+	status = pool.Status()
+	if len(status.Containers) != 3 {
+		t.Fatalf("containers after missing replacement = %d, want 3", len(status.Containers))
+	}
+	if docker.creates != initialCreates+1 {
+		t.Fatalf("create calls after missing replacement = %d, want %d", docker.creates, initialCreates+1)
+	}
+	foundReplacement := false
+	for _, container := range docker.containers {
+		if container.summary.ID != removed.summary.ID && container.summary.State == "running" {
+			foundReplacement = true
+			break
+		}
+	}
+	if !foundReplacement {
+		t.Fatalf("replacement container was not started: %+v", docker.containers)
+	}
+	docker.mu.Lock()
+	docker.containers[0].summary.State = "restarting"
+	docker.containers[0].summary.Status = "Restarting"
+	docker.mu.Unlock()
+	beforeRestartingCreates := docker.creates
+	pool.reconcile()
+	status = pool.Status()
+	if len(status.Containers) != 3 {
+		t.Fatalf("containers after restarting replacement = %d, want 3", len(status.Containers))
+	}
+	if docker.creates != beforeRestartingCreates+1 {
+		t.Fatalf("create calls after restarting replacement = %d, want %d", docker.creates, beforeRestartingCreates+1)
+	}
+}
+
+func TestNormalizeOutboundProxyURLWith(t *testing.T) {
+	cases := []struct {
+		input       string
+		inContainer bool
+		want        string
+	}{
+		{"http://127.0.0.1:7897", true, "http://host.docker.internal:7897"},
+		{"http://127.0.0.1:7897", false, "http://127.0.0.1:7897"},
+		{"http://localhost:7897", true, "http://host.docker.internal:7897"},
+		{"http://host.docker.internal:7897", true, "http://host.docker.internal:7897"},
+		{"", true, ""},
+	}
+	for _, testCase := range cases {
+		if got := normalizeOutboundProxyURLWith(testCase.input, testCase.inContainer); got != testCase.want {
+			t.Fatalf("normalizeOutboundProxyURLWith(%q, %v) = %q, want %q", testCase.input, testCase.inContainer, got, testCase.want)
+		}
+	}
 }

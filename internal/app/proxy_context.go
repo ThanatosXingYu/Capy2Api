@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 )
 
@@ -35,7 +36,42 @@ func proxyURLForRequest(request *http.Request, configured string) (*url.URL, err
 	if proxy == "" {
 		return http.ProxyFromEnvironment(request)
 	}
-	return url.Parse(proxy)
+	return url.Parse(normalizeOutboundProxyURL(proxy))
+}
+
+func runningInContainer() bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/.containerenv"); err == nil {
+		return true
+	}
+	return false
+}
+
+func normalizeOutboundProxyURL(proxy string) string {
+	return normalizeOutboundProxyURLWith(proxy, runningInContainer())
+}
+
+func normalizeOutboundProxyURLWith(proxy string, inContainer bool) string {
+	trimmed := strings.TrimSpace(proxy)
+	if trimmed == "" || !inContainer {
+		return trimmed
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return trimmed
+	}
+	if port := parsed.Port(); port != "" {
+		parsed.Host = "host.docker.internal:" + port
+	} else {
+		parsed.Host = "host.docker.internal"
+	}
+	return parsed.String()
 }
 
 func normalizeProxyURL(value string) (string, error) {

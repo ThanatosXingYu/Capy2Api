@@ -693,30 +693,18 @@ func (c *CapyClient) Sync(ctx context.Context, accountID string) (AccountView, e
 	}
 	profile, err := c.Profile(ctx, accountID)
 	if err != nil {
-		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = accountStatusForError(err)
-			stored.LastError = err.Error()
-			return nil
-		})
+		applyAccountSyncError(c.store, accountID, err)
 		return AccountView{}, err
 	}
 	orgID := strings.TrimSpace(profile.Preferences.PreferredOrgID)
 	if orgID == "" {
 		err := errors.New("Capy account has no preferred organization")
-		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = accountStatusForError(err)
-			stored.LastError = err.Error()
-			return nil
-		})
+		applyAccountSyncError(c.store, accountID, err)
 		return AccountView{}, err
 	}
 	models, err := c.Models(ctx, accountID, orgID)
 	if err != nil {
-		_, _ = c.store.UpdateAccount(accountID, func(stored *Account) error {
-			stored.Status = accountStatusForError(err)
-			stored.LastError = err.Error()
-			return nil
-		})
+		applyAccountSyncError(c.store, accountID, err)
 		return AccountView{}, err
 	}
 	devices, devicesErr := c.Devices(ctx, accountID, orgID)
@@ -866,16 +854,39 @@ func (s *CapySyncService) Start() {
 }
 
 func (s *CapySyncService) syncAll() {
+	accounts := make([]AccountView, 0)
 	for _, account := range s.store.Accounts() {
-		if !account.Enabled || account.Status != "active" {
-			continue
+		if account.Enabled && account.Status == "active" {
+			accounts = append(accounts, account)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		if _, err := s.capy.Sync(ctx, account.ID); err != nil {
-			log.Printf("sync Capy account %s: %v", account.ID, err)
-		}
-		cancel()
 	}
+	if len(accounts) == 0 {
+		return
+	}
+	workers := 6
+	if len(accounts) < workers {
+		workers = len(accounts)
+	}
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for accountID := range jobs {
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				if _, err := s.capy.Sync(ctx, accountID); err != nil {
+					log.Printf("sync Capy account %s: %v", accountID, err)
+				}
+				cancel()
+			}
+		}()
+	}
+	for _, account := range accounts {
+		jobs <- account.ID
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 func (s *CapySyncService) Close() {

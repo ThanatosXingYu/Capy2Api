@@ -528,19 +528,28 @@ export default function AccountsPage() {
     if (accounts.length === 0) return;
     const targets = [...accounts];
     const failures: Array<{ account: Account; reason: unknown }> = [];
+    const concurrency = Math.min(6, targets.length);
+    let nextIndex = 0;
+    let completed = 0;
     setBusy('sync:all');
-    setRefreshProgress({ label: '正在一键刷新账号', detail: `准备刷新 ${targets.length} 个账号`, current: 0, total: targets.length });
+    setRefreshProgress({ label: '正在一键刷新账号', detail: `准备并行刷新 ${targets.length} 个账号（并发 ${concurrency}）`, current: 0, total: targets.length });
     try {
-      for (let index = 0; index < targets.length; index += 1) {
-        const account = targets[index];
-        setRefreshProgress({ label: '正在一键刷新账号', detail: `正在刷新“${account.name}”（${index + 1}/${targets.length}）`, current: index, total: targets.length });
-        try {
-          await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
-        } catch (reason) {
-          failures.push({ account, reason });
+      const worker = async () => {
+        while (true) {
+          const index = nextIndex;
+          nextIndex += 1;
+          if (index >= targets.length) return;
+          const account = targets[index];
+          try {
+            await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
+          } catch (reason) {
+            failures.push({ account, reason });
+          }
+          completed += 1;
+          setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${completed}/${targets.length}${failures.length ? ` · 失败 ${failures.length}` : ''}`, current: completed, total: targets.length });
         }
-        setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${index + 1}/${targets.length}${failures.length ? ` · 失败 ${failures.length}` : ''}`, current: index + 1, total: targets.length });
-      }
+      };
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
       await load();
       if (failures.length === 0) {
         showToast('success', '一键刷新完成', `${targets.length} 个账号已全部刷新成功`);

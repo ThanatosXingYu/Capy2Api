@@ -183,11 +183,7 @@ func (a *API) HandleAccountCredentialImport(w http.ResponseWriter, r *http.Reque
 		}
 		synced, syncErr := a.capy.Sync(r.Context(), view.ID)
 		if syncErr != nil {
-			view, _ = a.store.UpdateAccount(view.ID, func(stored *Account) error {
-				stored.Status = accountStatusForError(syncErr)
-				stored.LastError = syncErr.Error()
-				return nil
-			})
+			view = applyAccountSyncError(a.store, view.ID, syncErr)
 			result.Errors = append(result.Errors, accountCredentialImportError{Name: item.Name, UserID: login.User.ID, Error: "凭据已保存，但账号同步失败: " + syncErr.Error()})
 		} else {
 			view = synced
@@ -244,11 +240,7 @@ func (a *API) HandleAccountLoginImport(w http.ResponseWriter, r *http.Request) {
 	}
 	synced, syncErr := a.capy.Sync(r.Context(), view.ID)
 	if syncErr != nil {
-		view, _ = a.store.UpdateAccount(view.ID, func(stored *Account) error {
-			stored.Status = accountStatusForError(syncErr)
-			stored.LastError = syncErr.Error()
-			return nil
-		})
+		view = applyAccountSyncError(a.store, view.ID, syncErr)
 		a.triggerDevicePool()
 		writeJSON(w, http.StatusOK, view)
 		return
@@ -469,11 +461,7 @@ func (a *API) HandleAccountSync(w http.ResponseWriter, r *http.Request) {
 	accountID := r.PathValue("id")
 	view, err := a.capy.Sync(r.Context(), accountID)
 	if err != nil {
-		_, _ = a.store.UpdateAccount(accountID, func(account *Account) error {
-			account.Status = accountStatusForError(err)
-			account.LastError = err.Error()
-			return nil
-		})
+		applyAccountSyncError(a.store, accountID, err)
 		a.triggerDevicePool()
 		writeJSON(w, http.StatusBadGateway, errorResponse{Error: err.Error()})
 		return
