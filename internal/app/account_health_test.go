@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+const testBashTool = `{"type":"function","name":"Bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}`
+
+const testWaitTools = `[{"type":"function","name":"wait_for_lease","description":"Wait for a lease","parameters":{"type":"object","properties":{"lease_id":{"type":"string"},"timeout_seconds":{"type":"integer"}},"required":["lease_id"]}},{"type":"function","name":"sleep","description":"Sleep","parameters":{"type":"object","properties":{"seconds":{"type":"integer"}},"required":["seconds"]}},{"type":"function","name":"Bash","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}]`
+
 func withAccountHealthVars(t *testing.T, defaultLimit, minLimit, maxLimit int, dynamic bool, threshold, recovery int, cooldownBase, cooldownMax time.Duration) {
 	t.Helper()
 	oldDefault := accountDefaultConcurrency
@@ -375,7 +379,7 @@ func TestAccountUsageStatsExcludesClientDisconnects(t *testing.T) {
 	}
 }
 
-func TestIgnorableBuiltinToolReturnsText(t *testing.T) {
+func TestIgnorableBuiltinToolReturnsProtocolError(t *testing.T) {
 	env := newStressEnv(t)
 	env.setMode("native_report_feedback")
 	body := stressResponsesBody(testAdsModel, stressTools(1), "hello", true, "auto")
@@ -383,25 +387,49 @@ func TestIgnorableBuiltinToolReturnsText(t *testing.T) {
 	if writer.Status() != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", writer.Status(), writer.Body())
 	}
-	if !strings.Contains(writer.Body(), "not available through this API") {
-		t.Fatalf("expected ignored built-in tool text:\n%s", writer.Body())
+	if !strings.Contains(writer.Body(), "response.failed") || !strings.Contains(writer.Body(), "model_called_builtin_tool") {
+		t.Fatalf("expected protocol failure for built-in tool:\n%s", writer.Body())
 	}
-	if strings.Contains(writer.Body(), "model_called_builtin_tool") {
-		t.Fatalf("unexpected built-in tool error:\n%s", writer.Body())
+	if strings.Contains(writer.Body(), "not available through this API") {
+		t.Fatalf("built-in tool must not be reported as completed:\n%s", writer.Body())
 	}
 }
 
 func TestDuplicateToolCallSuppressed(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")
-	env.setAssistantText(`{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}`)
-	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Call weather"},{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},{"type":"function_call_output","call_id":"call_1","output":"{\"temp\":21}"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	env.setAssistantText(`{"tool_calls":[{"name":"Bash","arguments":{"command":"echo hello"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run echo"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"echo hello\"}"},{"type":"function_call_output","call_id":"call_1","output":"hello"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
 	recorder := env.proxyRequest("/v1/responses", body)
 	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "invalid_tool_continuation") {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
 	if strings.Contains(recorder.Body.String(), "The tool result is:") || strings.Contains(recorder.Body.String(), `"type":"function_call"`) {
 		t.Fatalf("duplicate tool call must not be returned as final text:\n%s", recorder.Body.String())
+	}
+	env.mu.Lock()
+	payloads := append([]map[string]any(nil), env.jamPayloads...)
+	env.mu.Unlock()
+	if len(payloads) < 2 {
+		t.Fatalf("expected same-account continuation retry, got %d jam attempts", len(payloads))
+	}
+	secondMessage, _ := payloads[1]["message"].(string)
+	if !strings.Contains(secondMessage, "Bash") || !strings.Contains(secondMessage, "already has a tool result") {
+		t.Fatalf("second attempt did not explain the duplicate tool call:\n%s", secondMessage)
+	}
+}
+
+func TestReadOnlyDuplicateToolCallAllowed(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setAssistantText(`{"tool_calls":[{"name":"lease_status","arguments":{"lease_id":"op:lease"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Check lease"},{"type":"function_call","call_id":"call_1","name":"lease_status","arguments":"{\"lease_id\":\"op:lease\"}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Check again."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, `{"type":"function","name":"lease_status","description":"Check lease status","parameters":{"type":"object","properties":{"lease_id":{"type":"string"}},"required":["lease_id"]}}`)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"type":"function_call"`) || !strings.Contains(recorder.Body.String(), "lease_status") {
+		t.Fatalf("read-only duplicate call should be returned to the client:\n%s", recorder.Body.String())
 	}
 }
 
@@ -430,7 +458,7 @@ func TestToolResultEchoRetriesNextAccountWithContinuation(t *testing.T) {
 		t.Fatalf("expected at least two jam attempts, got %d", len(payloads))
 	}
 	secondMessage, _ := payloads[1]["message"].(string)
-	if strings.Count(secondMessage, "Tool continuation protocol:") < 2 || !strings.Contains(secondMessage, "previous attempt repeated a tool call") {
+	if strings.Count(secondMessage, "Tool continuation protocol:") != 1 || !strings.Contains(secondMessage, "repeated a tool result") {
 		t.Fatalf("second attempt did not include retry continuation instruction:\n%s", secondMessage)
 	}
 }
@@ -546,5 +574,62 @@ func TestModelUnavailableRotatesAccount(t *testing.T) {
 		if !isRetryableRunError(runErr) {
 			t.Fatalf("model_unavailable must be retryable: %+v", runErr)
 		}
+	}
+}
+
+func TestBuiltinWaitRetriesWithClientToolHint(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.importAccountWithCookie("test-cookie-2")
+	env.setEventMode("native_wait")
+	env.setAssistantText("The lease is still pending; I will continue with the next step.")
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "Capy built-in tool wait is not available through this API") || strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
+		t.Fatalf("built-in wait must not be reported as completed:\n%s", recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "The lease is still pending") {
+		t.Fatalf("expected retry summary from second account:\n%s", recorder.Body.String())
+	}
+	env.mu.Lock()
+	payloads := append([]map[string]any(nil), env.jamPayloads...)
+	env.mu.Unlock()
+	if len(payloads) < 2 {
+		t.Fatalf("expected at least two jam attempts, got %d", len(payloads))
+	}
+	firstMessage, _ := payloads[0]["message"].(string)
+	if !strings.Contains(firstMessage, "wait_for_lease") || !strings.Contains(firstMessage, "sleep") {
+		t.Fatalf("initial prompt did not expose client wait tools:\n%s", firstMessage)
+	}
+	secondMessage, _ := payloads[1]["message"].(string)
+	if !strings.Contains(secondMessage, "Capy built-in tool wait") || !strings.Contains(secondMessage, "wait_for_lease") || !strings.Contains(secondMessage, "sleep") {
+		t.Fatalf("retry prompt did not tell the model to use client wait tools:\n%s", secondMessage)
+	}
+}
+
+func TestBuiltinWaitDoesNotFakeCompletion(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setEventMode("native_wait")
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), "Capy built-in tool wait is not available through this API") {
+		t.Fatalf("built-in wait must not be reported as completed:\n%s", recorder.Body.String())
+	}
+	env.mu.Lock()
+	payloads := append([]map[string]any(nil), env.jamPayloads...)
+	env.mu.Unlock()
+	if len(payloads) < 2 {
+		t.Fatalf("expected same-account retry with client tool hint, got %d jam attempts", len(payloads))
+	}
+	secondMessage, _ := payloads[1]["message"].(string)
+	if !strings.Contains(secondMessage, "Capy built-in tool wait") || !strings.Contains(secondMessage, "wait_for_lease") {
+		t.Fatalf("retry prompt did not tell the model to use client wait tools:\n%s", secondMessage)
 	}
 }

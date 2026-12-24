@@ -230,6 +230,22 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				},
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
+		case "native_wait":
+			if fakeJWTSubject(r) == "user_1" {
+				items = append(items, map[string]any{
+					"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
+					"payload": map[string]any{
+						"blocks": []any{
+							map[string]any{"id": "b1", "type": "tool_use", "toolName": "wait", "args": map[string]any{"ids": []any{"op:lease"}, "timeout_seconds": 5}},
+						},
+						"stopReason": "tool_use",
+						"usage":      map[string]any{"inputTokens": 10, "outputTokens": 5, "cacheReadTokens": 0, "reasoningTokens": 0},
+					},
+					"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+				})
+				break
+			}
+			fallthrough
 		default:
 			if emptyUser1 && fakeJWTSubject(r) == "user_1" {
 				items = append(items, map[string]any{

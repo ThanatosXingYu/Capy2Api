@@ -208,10 +208,11 @@ func (p *Proxy) HandleModels(w http.ResponseWriter, _ *http.Request, _ APIKey) {
 }
 
 type capyRunError struct {
-	Status    int
-	Code      string
-	Message   string
-	Retryable bool
+	Status      int
+	Code        string
+	Message     string
+	Retryable   bool
+	BuiltinTool string
 }
 
 func (e *capyRunError) Error() string { return e.Message }
@@ -366,10 +367,10 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			audit.ResponseHeaders = auditHeaders(captured.Header())
 		}
 		p.record(audit)
-		log.Printf("request_summary request_id=%s path=%s model=%s account=%s arrived_at=%s headers_at=%s first_sse_at=%s last_sse_at=%s client_disconnected_at=%s total_ms=%d upstream_started_at=%s upstream_ended_at=%s outcome=%s status=%d upstream_running_at_disconnect=%v upstream_cancelled=%v upstream_cancel_ok=%v error=%q",
+		log.Printf("request_summary request_id=%s path=%s model=%s account=%s arrived_at=%s headers_at=%s first_sse_at=%s last_sse_at=%s client_disconnected_at=%s total_ms=%d upstream_started_at=%s upstream_ended_at=%s outcome=%s status=%d tool_choice_transport=prompt retry_count=%d upstream_running_at_disconnect=%v upstream_cancelled=%v upstream_cancel_ok=%v error=%q",
 			requestID, r.URL.Path, audit.Model, selectedAccountID,
 			formatLogTime(started), formatLogTimePtr(audit.HeadersSentAt), formatLogTimePtr(audit.FirstSSEAt), formatLogTimePtr(audit.LastSSEAt), formatLogTimePtr(audit.ClientDisconnectedAt),
-			audit.LatencyMS, formatLogTimePtr(audit.UpstreamStartedAt), formatLogTimePtr(audit.UpstreamEndedAt), outcome, audit.Status,
+			audit.LatencyMS, formatLogTimePtr(audit.UpstreamStartedAt), formatLogTimePtr(audit.UpstreamEndedAt), outcome, audit.Status, audit.RetryCount,
 			audit.UpstreamRunningAtDisconnect, audit.UpstreamCancelled, audit.UpstreamCancelOK, audit.Error)
 	}()
 
@@ -576,7 +577,18 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	var lastRunErr *capyRunError
 	currentPrompt := prompt
 	toolResults := collectToolResultContents(chatPayload["messages"])
-	for routeIndex, route := range routes {
+	continuationRetries := 0
+	scheduleContinuationRetry := func(route ModelRoute, originalIndex int) bool {
+		if continuationRetries >= maxContinuationRetries {
+			return false
+		}
+		continuationRetries++
+		routes = append(routes, route)
+		originalIndexes = append(originalIndexes, originalIndex)
+		return true
+	}
+	for routeIndex := 0; routeIndex < len(routes); routeIndex++ {
+		route := routes[routeIndex]
 		if routeIndex > 0 {
 			if releaseSlot != nil {
 				releaseSlot()
@@ -663,7 +675,17 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			}
 			p.cancelJamIfNeeded(requestID, route, jam.ID, state)
 			lastRunErr = runErr
+			if runErr.Code == "model_called_builtin_tool" {
+				currentPrompt = buildBuiltinToolRetryPrompt(prompt, runErr.BuiltinTool, toolSpec)
+			}
 			canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+			if !canRetry && runErr.Code == "model_called_builtin_tool" && isRetryableRunError(runErr) && (!streaming || firstTokenAt.IsZero()) {
+				if scheduleContinuationRetry(route, originalIndex) {
+					audit.RetryCount++
+					log.Printf("builtin_tool_retry_scheduled request_id=%s account=%s tool=%s retry_count=%d", requestID, route.Account.ID, runErr.BuiltinTool, audit.RetryCount)
+					continue
+				}
+			}
 			if canRetry && isRetryableRunError(runErr) {
 				audit.RetryCount++
 				continue
@@ -719,34 +741,44 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		}
 		if toolSpec != nil {
 			duplicateOnly := false
+			duplicateCalls := make([]chatToolCall, 0, len(result.ToolCalls))
 			if len(result.ToolCalls) > 0 && len(priorToolResults) > 0 {
 				remaining := make([]chatToolCall, 0, len(result.ToolCalls))
-				duplicateCount := 0
 				for _, call := range result.ToolCalls {
+					if isReadOnlyToolCall(call) {
+						remaining = append(remaining, call)
+						continue
+					}
 					key := strings.TrimSpace(call.Function.Name) + "\x00" + normalizeDuplicateArguments(call.Function.Arguments)
 					if _, ok := priorToolResults[key]; ok {
-						duplicateCount++
-						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s", requestID, route.Account.ID, call.Function.Name)
+						duplicateCalls = append(duplicateCalls, call)
+						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s reason=identical_mutating_call", requestID, route.Account.ID, call.Function.Name)
 						continue
 					}
 					remaining = append(remaining, call)
 				}
-				if len(remaining) == 0 && duplicateCount > 0 {
+				if len(remaining) == 0 && len(duplicateCalls) > 0 {
 					duplicateOnly = true
 				} else {
 					result.ToolCalls = remaining
 				}
 			}
 			if duplicateOnly {
-				log.Printf("tool_continuation_retry request_id=%s account=%s reason=duplicate_tool_call upstream_stop_reason=%s finish_reason=%s",
-					requestID, route.Account.ID, result.UpstreamStopReason, result.FinishReason)
+				log.Printf("tool_continuation_retry request_id=%s account=%s reason=duplicate_tool_call retry_count=%d tool_choice_transport=prompt duplicate_tools=%s upstream_stop_reason=%s finish_reason=%s",
+					requestID, route.Account.ID, audit.RetryCount+1, toolCallNames(duplicateCalls), result.UpstreamStopReason, result.FinishReason)
 				p.cancelJamForRetry(requestID, route, jam.ID, state)
 				lastRunErr = &capyRunError{Status: http.StatusBadGateway, Code: "invalid_tool_continuation", Message: "model repeated a tool call with an existing tool result instead of continuing"}
-				currentPrompt = prompt + "\n\n" + toolContinuationInstruction + "\n\n" + toolContinuationRetryInstruction
-				canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
-				if canRetry {
-					audit.RetryCount++
-					continue
+				currentPrompt = buildContinuationRetryPrompt(prompt, buildDuplicateToolRetryInstruction(duplicateCalls))
+				if !streaming || firstTokenAt.IsZero() {
+					if routeIndex < len(routes)-1 {
+						audit.RetryCount++
+						continue
+					}
+					if scheduleContinuationRetry(route, originalIndex) {
+						audit.RetryCount++
+						log.Printf("tool_continuation_retry_scheduled request_id=%s account=%s reason=duplicate_tool_call retry_count=%d", requestID, route.Account.ID, audit.RetryCount)
+						continue
+					}
 				}
 				audit.Error = lastRunErr.Message
 				if streaming && emitter.Started() {
@@ -762,11 +794,17 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 					requestID, route.Account.ID, result.UpstreamStopReason, result.FinishReason, len(result.Content))
 				p.cancelJamForRetry(requestID, route, jam.ID, state)
 				lastRunErr = &capyRunError{Status: http.StatusBadGateway, Code: "invalid_tool_continuation", Message: "model repeated a tool result instead of continuing"}
-				currentPrompt = prompt + "\n\n" + toolContinuationInstruction + "\n\n" + toolContinuationRetryInstruction
-				canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
-				if canRetry {
-					audit.RetryCount++
-					continue
+				currentPrompt = buildContinuationRetryPrompt(prompt, toolResultEchoRetryInstruction)
+				if !streaming || firstTokenAt.IsZero() {
+					if routeIndex < len(routes)-1 {
+						audit.RetryCount++
+						continue
+					}
+					if scheduleContinuationRetry(route, originalIndex) {
+						audit.RetryCount++
+						log.Printf("tool_continuation_retry_scheduled request_id=%s account=%s reason=tool_result_echo retry_count=%d", requestID, route.Account.ID, audit.RetryCount)
+						continue
+					}
 				}
 				audit.Error = lastRunErr.Message
 				if streaming && emitter.Started() {
@@ -990,6 +1028,106 @@ const toolContinuationInstruction = `Tool continuation protocol:
 
 const toolContinuationRetryInstruction = `The previous attempt repeated a tool call that already has a tool result. Do not call the same tool with the same arguments again. Either call a different tool or a different command, or provide a final summary based on the actual evidence.`
 
+const toolResultEchoRetryInstruction = `The previous attempt repeated a tool result or its UNTRUSTED_OUTPUT wrapper instead of continuing. Do not repeat the tool result or wrapper. Use the existing tool result to continue: call the next appropriate client function, or provide a final summary based on the actual evidence.`
+
+const maxContinuationRetries = 2
+
+func buildContinuationRetryPrompt(prompt, extra string) string {
+	var builder strings.Builder
+	builder.WriteString(prompt)
+	if !strings.Contains(prompt, toolContinuationInstruction) {
+		builder.WriteString("\n\n")
+		builder.WriteString(toolContinuationInstruction)
+	}
+	builder.WriteString("\n\n")
+	builder.WriteString(toolContinuationRetryInstruction)
+	if strings.TrimSpace(extra) != "" {
+		builder.WriteString("\n\n")
+		builder.WriteString(strings.TrimSpace(extra))
+	}
+	return builder.String()
+}
+
+func buildDuplicateToolRetryInstruction(calls []chatToolCall) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("The previous attempt repeated a tool call that already has a tool result in the conversation:\n")
+	for _, call := range calls {
+		name := strings.TrimSpace(call.Function.Name)
+		if name == "" {
+			continue
+		}
+		args := truncateLogValue(strings.TrimSpace(call.Function.Arguments), 300)
+		builder.WriteString("- ")
+		builder.WriteString(name)
+		builder.WriteString("(")
+		builder.WriteString(args)
+		builder.WriteString(")\n")
+	}
+	builder.WriteString("Do not call the same tool with the same arguments again. Use the existing tool result to continue. Either call a different client function with different arguments, or provide a final summary based on the actual evidence.")
+	return builder.String()
+}
+
+func buildBuiltinToolRetryPrompt(prompt, builtinTool string, spec *toolCallingSpec) string {
+	builtinTool = strings.TrimSpace(builtinTool)
+	var builder strings.Builder
+	builder.WriteString(prompt)
+	if !strings.Contains(prompt, toolContinuationInstruction) {
+		builder.WriteString("\n\n")
+		builder.WriteString(toolContinuationInstruction)
+	}
+	builder.WriteString("\n\nThe previous attempt called Capy built-in tool ")
+	builder.WriteString(builtinTool)
+	builder.WriteString(", which is not available through this API. Do not call it again.")
+	if strings.EqualFold(builtinTool, "wait") {
+		if replacements := waitClientToolNames(spec); len(replacements) > 0 {
+			builder.WriteString(" Use the client-provided ")
+			builder.WriteString(strings.Join(replacements, " or "))
+			builder.WriteString(" function instead, following its schema in Available functions.")
+		}
+	}
+	builder.WriteString(" Continue by calling a client-provided function or by providing a normal response based on the conversation.")
+	return builder.String()
+}
+
+func waitClientToolNames(spec *toolCallingSpec) []string {
+	if spec == nil {
+		return nil
+	}
+	names := make([]string, 0, 2)
+	for _, candidate := range []string{"wait_for_lease", "sleep"} {
+		if name := findClientTool(spec, candidate); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+func isReadOnlyToolCall(call chatToolCall) bool {
+	return isReadOnlyToolName(call.Function.Name)
+}
+
+func isReadOnlyToolName(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	if normalized == "" {
+		return false
+	}
+	switch normalized {
+	case "lease_status", "traffic_search", "wait_for_lease", "sleep", "read", "ls", "glob", "grep",
+		"status", "list", "search", "query", "fetch", "get", "health", "ping", "read_file", "list_files",
+		"search_files", "get_status", "check_status":
+		return true
+	}
+	for _, prefix := range []string{"get_", "list_", "read_", "search_", "query_", "fetch_", "describe_", "show_", "check_", "status_"} {
+		if strings.HasPrefix(normalized, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 var capyNoProgressTimeout = 180 * time.Second
 var capyPollInterval = 350 * time.Millisecond
 var capyCreateJamTimeout = 30 * time.Second
@@ -1186,15 +1324,17 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 								}
 								if isIgnorableBuiltinTool(block.ToolName) {
 									log.Printf("native_tool_use_ignored request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
-									result.Content = "Capy built-in tool " + block.ToolName + " is not available through this API; the request was completed without calling it."
-									result.FinishReason = "stop"
-									p.cancelJam(requestID, route, jamID, state)
-									finalSeen = true
-									break blocksLoop
+								} else {
+									log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
 								}
-								log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
+								message := "model called Capy built-in tool " + block.ToolName + "; only the provided functions are allowed"
+								if strings.EqualFold(block.ToolName, "wait") {
+									if replacements := waitClientToolNames(toolSpec); len(replacements) > 0 {
+										message = "model called Capy built-in tool wait; use the client-provided " + strings.Join(replacements, " or ") + " function instead"
+									}
+								}
 								p.cancelJam(requestID, route, jamID, state)
-								return result, &capyRunError{Status: http.StatusBadGateway, Code: "model_called_builtin_tool", Message: "model called Capy built-in tool " + block.ToolName + "; only the provided functions are allowed"}
+								return result, &capyRunError{Status: http.StatusBadGateway, Code: "model_called_builtin_tool", Message: message, BuiltinTool: block.ToolName}
 							}
 						}
 					}
