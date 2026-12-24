@@ -1066,6 +1066,20 @@ func TestTransientSyncErrorKeepsAccountActive(t *testing.T) {
 	if !strings.Contains(account.LastError, "connection refused") {
 		t.Fatalf("transient sync error was not recorded: %q", account.LastError)
 	}
+	if _, err := env.store.UpdateAccount(view.ID, func(stored *Account) error {
+		stored.Status = "syncing"
+		return nil
+	}); err != nil {
+		t.Fatalf("set syncing: %v", err)
+	}
+	applyAccountSyncError(env.store, view.ID, fmt.Errorf("proxyconnect tcp: dial tcp 127.0.0.1:7897: connect: connection refused"))
+	account, _, _, err = env.store.Account(view.ID)
+	if err != nil {
+		t.Fatalf("account after syncing transient error: %v", err)
+	}
+	if account.Status != "active" {
+		t.Fatalf("syncing account stayed %q after transient error, want active", account.Status)
+	}
 	applyAccountSyncError(env.store, view.ID, &capyAPIError{Status: http.StatusForbidden, Code: "capy/AccountSuspended", Message: "Account suspended"})
 	account, _, _, err = env.store.Account(view.ID)
 	if err != nil {

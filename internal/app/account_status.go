@@ -70,6 +70,9 @@ func applyAccountSyncError(store *Store, accountID string, err error) AccountVie
 	}
 	view, _ := store.UpdateAccount(accountID, func(account *Account) error {
 		if isTransientSyncError(err) {
+			if strings.EqualFold(strings.TrimSpace(account.Status), "syncing") {
+				account.Status = "active"
+			}
 			account.LastError = err.Error()
 			return nil
 		}
