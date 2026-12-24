@@ -21,6 +21,13 @@ function accountIsBanned(account: Account) {
   return account.status === 'banned' || (account.status === 'error' && /suspended/i.test(account.last_error || ''));
 }
 
+function accountStatusKey(account: Account): keyof typeof statusMeta {
+  if (account.status === 'active' && !account.enabled) {
+    return 'paused';
+  }
+  return account.status;
+}
+
 type RefreshProgress = { label: string; detail?: string; current: number; total: number };
 
 type AccountSyncProgress = {
@@ -276,7 +283,7 @@ export default function AccountsPage() {
           || account.id.includes(normalized)
           || (account.org_id || '').toLowerCase().includes(normalized)
           || (account.note || '').toLowerCase().includes(normalized);
-        return matchesQuery && (!statusFilter || account.status === statusFilter);
+        return matchesQuery && (!statusFilter || accountStatusKey(account) === statusFilter);
       })
       .sort((left, right) => Number(connectedDevices(right).length > 0) - Number(connectedDevices(left).length > 0));
   }, [accounts, query, statusFilter]);
@@ -819,7 +826,7 @@ export default function AccountsPage() {
               </TableHeader>
               <TableBody items={paginated} emptyContent={<EmptyState icon={Users} title={accounts.length === 0 ? '尚未导入账号' : '没有匹配账号'} description={accounts.length === 0 ? '点击“导入登录态”并粘贴 Capy 的 __client cookie' : '请调整搜索条件或账号状态筛选'} />}>
                 {(account) => {
-                  const status = statusMeta[account.status] || statusMeta.error;
+                  const status = statusMeta[accountStatusKey(account)] || statusMeta.error;
                   const devices = connectedDevices(account);
                   const banned = accountIsBanned(account);
                   return (
@@ -955,7 +962,7 @@ export default function AccountsPage() {
                   <div><dt className="text-xs text-zinc-400">邮箱</dt><dd className="mt-1 break-all text-sm font-medium text-zinc-800">{detailAccount.user.email || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">Capy 用户 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.user.id || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">组织 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.org_id || '—'}</dd></div>
-                  <div><dt className="text-xs text-zinc-400">账号状态</dt><dd className="mt-1"><Chip color={(statusMeta[detailAccount.status] || statusMeta.error).color} radius="sm" size="sm" variant="flat">{(statusMeta[detailAccount.status] || statusMeta.error).label}</Chip></dd></div>
+                  <div><dt className="text-xs text-zinc-400">账号状态</dt><dd className="mt-1"><Chip color={(statusMeta[accountStatusKey(detailAccount)] || statusMeta.error).color} radius="sm" size="sm" variant="flat">{(statusMeta[accountStatusKey(detailAccount)] || statusMeta.error).label}</Chip></dd></div>
                   <div><dt className="text-xs text-zinc-400">最近同步</dt><dd className="mt-1 text-sm text-zinc-600">{formatDateTime(detailAccount.last_sync_at)}</dd></div>
                   <div><dt className="text-xs text-zinc-400">最近错误</dt><dd className="mt-1 break-words text-sm text-zinc-600">{detailAccount.last_error || '—'}</dd></div>
                 </dl>
