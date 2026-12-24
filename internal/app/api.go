@@ -482,55 +482,147 @@ type accountSyncFailure struct {
 	Error string `json:"error"`
 }
 
-func (a *API) HandleAccountSyncAll(w http.ResponseWriter, r *http.Request) {
-	accounts := a.store.Accounts()
-	if len(accounts) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "succeeded": 0, "failed": 0, "failures": []accountSyncFailure{}})
-		return
-	}
-	type syncResult struct {
-		id   string
-		name string
-		err  error
-	}
-	results := make([]syncResult, len(accounts))
+type accountSyncResult struct {
+	id   string
+	name string
+	err  error
+}
+
+type accountSyncProgress struct {
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+	Succeeded int    `json:"succeeded"`
+	Failed    int    `json:"failed"`
+	ID        string `json:"id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type accountSyncResponse struct {
+	Total     int                  `json:"total"`
+	Succeeded int                  `json:"succeeded"`
+	Failed    int                  `json:"failed"`
+	Failures  []accountSyncFailure `json:"failures"`
+}
+
+func (a *API) syncAccounts(ctx context.Context, accounts []AccountView, onProgress func(accountSyncProgress)) []accountSyncResult {
+	results := make([]accountSyncResult, len(accounts))
 	workers := 10
 	if len(accounts) < workers {
 		workers = len(accounts)
 	}
 	jobs := make(chan int)
 	var wg sync.WaitGroup
+	var progressMu sync.Mutex
+	completed, succeeded, failed := 0, 0, 0
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for index := range jobs {
 				account := accounts[index]
-				ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-				_, err := a.capy.Sync(ctx, account.ID)
+				syncCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+				_, err := a.capy.Sync(syncCtx, account.ID)
 				cancel()
-				results[index] = syncResult{id: account.ID, name: account.Name, err: err}
+				results[index] = accountSyncResult{id: account.ID, name: account.Name, err: err}
 				if err != nil {
 					applyAccountSyncError(a.store, account.ID, err)
 				}
+				progressMu.Lock()
+				completed++
+				if err != nil {
+					failed++
+				} else {
+					succeeded++
+				}
+				if onProgress != nil {
+					event := accountSyncProgress{
+						Completed: completed, Total: len(accounts), Succeeded: succeeded, Failed: failed,
+						ID: account.ID, Name: account.Name,
+					}
+					if err != nil {
+						event.Error = err.Error()
+					}
+					onProgress(event)
+				}
+				progressMu.Unlock()
 			}
 		}()
 	}
 	for index := range accounts {
-		jobs <- index
+		select {
+		case jobs <- index:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return results
+		}
 	}
 	close(jobs)
 	wg.Wait()
-	a.triggerDevicePool()
+	return results
+}
+
+func buildAccountSyncResponse(accounts []AccountView, results []accountSyncResult) accountSyncResponse {
 	failures := make([]accountSyncFailure, 0)
 	for _, result := range results {
 		if result.err != nil {
 			failures = append(failures, accountSyncFailure{ID: result.id, Name: result.name, Error: result.err.Error()})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"total": len(accounts), "succeeded": len(accounts) - len(failures), "failed": len(failures), "failures": failures,
+	return accountSyncResponse{
+		Total: len(accounts), Succeeded: len(accounts) - len(failures), Failed: len(failures), Failures: failures,
+	}
+}
+
+func (a *API) HandleAccountSyncAll(w http.ResponseWriter, r *http.Request) {
+	accounts := a.store.Accounts()
+	stream := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream") || r.URL.Query().Get("stream") == "1"
+	if !stream {
+		if len(accounts) == 0 {
+			writeJSON(w, http.StatusOK, accountSyncResponse{Total: 0, Succeeded: 0, Failed: 0, Failures: []accountSyncFailure{}})
+			return
+		}
+		results := a.syncAccounts(r.Context(), accounts, nil)
+		a.triggerDevicePool()
+		writeJSON(w, http.StatusOK, buildAccountSyncResponse(accounts, results))
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		if len(accounts) == 0 {
+			writeJSON(w, http.StatusOK, accountSyncResponse{Total: 0, Succeeded: 0, Failed: 0, Failures: []accountSyncFailure{}})
+			return
+		}
+		results := a.syncAccounts(r.Context(), accounts, nil)
+		a.triggerDevicePool()
+		writeJSON(w, http.StatusOK, buildAccountSyncResponse(accounts, results))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	writeEvent := func(event string, payload any) bool {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, data); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+	if len(accounts) == 0 {
+		writeEvent("done", accountSyncResponse{Total: 0, Succeeded: 0, Failed: 0, Failures: []accountSyncFailure{}})
+		return
+	}
+	results := a.syncAccounts(r.Context(), accounts, func(progress accountSyncProgress) {
+		writeEvent("progress", progress)
 	})
+	a.triggerDevicePool()
+	writeEvent("done", buildAccountSyncResponse(accounts, results))
 }
 
 func (a *API) HandleKeys(w http.ResponseWriter, _ *http.Request) {
@@ -725,8 +817,10 @@ type auditListItem struct {
 	CompletionLatencyMS int64     `json:"completion_latency_ms,omitempty"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
+	TokensPerSecond     float64   `json:"tokens_per_second,omitempty"`
 	CachedTokens        int64     `json:"cached_tokens,omitempty"`
 	ReasoningTokens     int64     `json:"reasoning_tokens,omitempty"`
+	Outcome             string    `json:"outcome,omitempty"`
 	Streaming           bool      `json:"streaming"`
 	HasRequestBody      bool      `json:"has_request_body"`
 	HasResponseBody     bool      `json:"has_response_body"`
@@ -761,13 +855,14 @@ func auditItem(record UsageRecord, accountName, keyName string) auditListItem {
 	if method == "" {
 		method = http.MethodPost
 	}
+	tokensPerSecond := calculateTokensPerSecond(record)
 	return auditListItem{
 		ID: record.ID, Timestamp: record.Timestamp, Method: method, Path: record.Path,
 		Model: record.Model, UpstreamModel: record.UpstreamModel, AccountName: accountName, KeyName: keyName,
 		Status: record.Status, LatencyMS: record.LatencyMS,
 		FirstTokenLatencyMS: record.FirstTokenLatencyMS, CompletionLatencyMS: record.CompletionLatencyMS, InputTokens: record.InputTokens,
-		OutputTokens: record.OutputTokens, CachedTokens: record.CachedTokens,
-		ReasoningTokens: record.ReasoningTokens, Streaming: record.Streaming,
+		OutputTokens: record.OutputTokens, TokensPerSecond: tokensPerSecond, CachedTokens: record.CachedTokens,
+		ReasoningTokens: record.ReasoningTokens, Outcome: record.Outcome, Streaming: record.Streaming,
 		HasRequestBody: record.RequestBody != "", HasResponseBody: record.ResponseBody != "",
 		RetryCount: record.RetryCount,
 	}
@@ -857,6 +952,7 @@ func (a *API) HandleAuditDetail(w http.ResponseWriter, r *http.Request) {
 		if record.Method == "" {
 			record.Method = http.MethodPost
 		}
+		record.TokensPerSecond = calculateTokensPerSecond(record)
 		accounts, keys := a.auditNames()
 		writeJSON(w, http.StatusOK, auditDetailResponse{
 			UsageRecord: record, AccountName: accounts[record.AccountID], KeyName: keys[record.APIKeyID],

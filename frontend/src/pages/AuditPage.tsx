@@ -61,6 +61,28 @@ function formatLatency(milliseconds: number) {
   return `${(milliseconds / 1000).toFixed(milliseconds < 10_000 ? 2 : 1)} s`;
 }
 
+function formatTokensPerSecond(value?: number) {
+  if (!value || value <= 0) return '—';
+  return `${value >= 100 ? Math.round(value) : value.toFixed(1)} tok/s`;
+}
+
+const outcomeLabels: Record<string, string> = {
+  completed: '完成',
+  client_disconnected: '客户端断开',
+  upstream_idle_timeout: '上游无进展',
+  upstream_timeout: '上游超时',
+  queue_timeout: '排队超时',
+  account_unavailable: '无可用账号',
+  insufficient_quota: '额度不足',
+  upstream_error: '上游错误',
+  relay_error: '中转错误',
+};
+
+function outcomeLabel(outcome?: string) {
+  if (!outcome) return '';
+  return outcomeLabels[outcome] || outcome;
+}
+
 function LatencyBreakdown({ record }: { record: Pick<AuditRecordSummary, 'streaming' | 'latency_ms' | 'first_token_latency_ms' | 'completion_latency_ms'> }) {
   if (!record.streaming) {
     return <div className="min-w-28 whitespace-nowrap text-[11px] tabular-nums text-zinc-500"><p><span className="text-zinc-400">首字</span> 不适用</p><p className="mt-1 flex items-center gap-1"><Clock3 size={11} className="text-zinc-400" /><span className="text-zinc-400">耗时</span> {formatLatency(record.latency_ms)}</p></div>;
@@ -397,11 +419,12 @@ export default function AuditPage() {
                     <div className="min-w-28">
                       <p className="font-medium tabular-nums text-zinc-800">{formatTokens(record.input_tokens + record.output_tokens)}</p>
                       <div className="mt-1 flex items-center gap-2 text-[11px] tabular-nums text-zinc-400"><span className="flex items-center gap-0.5"><ArrowDownToLine size={11} />{formatTokens(record.input_tokens)}</span><span className="flex items-center gap-0.5"><ArrowUpFromLine size={11} />{formatTokens(record.output_tokens)}</span></div>
+                      <p className="mt-1 whitespace-nowrap text-[11px] tabular-nums text-zinc-500">输出速度 {formatTokensPerSecond(record.tokens_per_second)}</p>
                     </div>
                   </TableCell>
                   <TableCell>
                     <Button aria-label={`查看请求 ${record.id} 的完整内容，状态码 ${record.status}，重试 ${record.retry_count} 次`} className="h-auto min-h-8 py-1" color={statusColor(record.status)} radius="sm" size="sm" variant="flat" onPress={() => void openDetail(record)}>
-                      <span className="flex flex-col items-center font-mono text-xs font-semibold"><span>{record.status || '—'}</span>{record.retry_count > 0 ? <span className="text-[10px] font-normal">重试 {record.retry_count} 次</span> : null}</span>
+                      <span className="flex flex-col items-center font-mono text-xs font-semibold"><span>{record.status || '—'}</span>{record.outcome && record.outcome !== 'completed' ? <span className="text-[10px] font-normal">{outcomeLabel(record.outcome)}</span> : null}{record.retry_count > 0 ? <span className="text-[10px] font-normal">重试 {record.retry_count} 次</span> : null}</span>
                     </Button>
                   </TableCell>
                   <TableCell><LatencyBreakdown record={record} /></TableCell>
@@ -434,7 +457,7 @@ export default function AuditPage() {
                   <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">模型</p><p className="mt-1 truncate text-xs font-medium text-zinc-800" title={detail.model}>{detail.model || '未知模型'}</p></div>
                   <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">路由账号</p><p className="mt-1 truncate text-xs font-medium text-zinc-800" title={detail.account_name || undefined}>{detail.account_name || '—'}</p></div>
                   <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">密钥</p><p className="mt-1 truncate text-xs font-medium text-zinc-800" title={detail.key_name || undefined}>{detail.key_name || '—'}</p></div>
-                  <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">状态与耗时</p><div className="mt-1 flex items-center gap-3"><Chip color={statusColor(detail.status)} radius="sm" size="sm" variant="flat">{detail.status}</Chip><LatencyBreakdown record={detail} /></div>{detail.retry_count > 0 ? <p className="mt-1 text-[11px] font-medium text-amber-600">已重试 {detail.retry_count} 次</p> : null}</div>
+                  <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">状态与耗时</p><div className="mt-1 flex items-center gap-3"><Chip color={statusColor(detail.status)} radius="sm" size="sm" variant="flat">{detail.status}</Chip><LatencyBreakdown record={detail} /></div>{detail.outcome && detail.outcome !== 'completed' ? <p className="mt-1 text-[11px] font-medium text-zinc-600">{outcomeLabel(detail.outcome)}</p> : null}<p className="mt-1 whitespace-nowrap text-[11px] tabular-nums text-zinc-500">输出速度 {formatTokensPerSecond(detail.tokens_per_second)}</p>{detail.retry_count > 0 ? <p className="mt-1 text-[11px] font-medium text-amber-600">已重试 {detail.retry_count} 次</p> : null}</div>
                   <div className="bg-white px-5 py-3"><p className="text-[11px] text-zinc-400">请求时间</p><time className="mt-1 block whitespace-nowrap text-xs tabular-nums text-zinc-700" dateTime={detail.timestamp}>{formatRequestTime(detail.timestamp)}</time></div>
                 </div>
                 {detail.error ? <div className="flex items-start gap-2 border-b border-red-200 bg-red-50 px-5 py-3 text-xs text-red-700"><AlertCircle className="mt-0.5 shrink-0" size={14} /><span className="break-all">{detail.error}</span></div> : null}

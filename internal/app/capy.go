@@ -388,19 +388,39 @@ func selectClerkSession(sessions []clerkSession, preferredID string) (clerkSessi
 func (c *CapyClient) mintClerkToken(ctx context.Context, clientCookie, sessionID string) (string, time.Time, error) {
 	base := strings.TrimRight(c.config.Snapshot().ClerkAPIBaseURL, "/")
 	endpoint := base + "/v1/client/sessions/" + url.PathEscape(sessionID) + "/tokens?_clerk_js_version=" + capyClerkJSVersion
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
-	if err != nil {
-		return "", time.Time{}, err
+	var response *http.Response
+	var body []byte
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+		if reqErr != nil {
+			return "", time.Time{}, reqErr
+		}
+		c.applyClerkHeaders(request, clientCookie)
+		response, err = c.client.Do(request)
+		if err == nil {
+			if response.StatusCode >= 500 && attempt < 2 {
+				response.Body.Close()
+				if !sleepContext(ctx, time.Duration(attempt+1)*250*time.Millisecond) {
+					break
+				}
+				continue
+			}
+			body, err = io.ReadAll(io.LimitReader(response.Body, 2<<20))
+			response.Body.Close()
+			if err == nil {
+				break
+			}
+		}
+		if ctx.Err() != nil || attempt == 2 {
+			break
+		}
+		if !sleepContext(ctx, time.Duration(attempt+1)*250*time.Millisecond) {
+			break
+		}
 	}
-	c.applyClerkHeaders(request, clientCookie)
-	response, err := c.client.Do(request)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("Capy token request failed: %w", err)
-	}
-	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, 2<<20))
-	if err != nil {
-		return "", time.Time{}, err
 	}
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusNotFound {
 		return "", time.Time{}, &capyCredentialsUnavailableError{err: fmt.Errorf("Capy session is no longer active (%d); re-import the __client cookie", response.StatusCode)}

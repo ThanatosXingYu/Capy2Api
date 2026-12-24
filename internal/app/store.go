@@ -384,6 +384,7 @@ type UsageRecord struct {
 	CompletionLatencyMS         int64               `json:"completion_latency_ms,omitempty"`
 	InputTokens                 int64               `json:"input_tokens"`
 	OutputTokens                int64               `json:"output_tokens"`
+	TokensPerSecond             float64             `json:"tokens_per_second,omitempty"`
 	CachedTokens                int64               `json:"cached_tokens,omitempty"`
 	ReasoningTokens             int64               `json:"reasoning_tokens,omitempty"`
 	Streaming                   bool                `json:"streaming"`

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"strings"
@@ -299,6 +300,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			audit.FirstTokenLatencyMS = firstTokenAt.Sub(started).Milliseconds()
 			audit.CompletionLatencyMS = finished.Sub(firstTokenAt).Milliseconds()
 		}
+		audit.TokensPerSecond = calculateTokensPerSecond(audit)
 		status, headersAt, firstWriteAt, lastWriteAt, body := captured.Snapshot()
 		audit.Status = status
 		if logicalStatus != 0 {
@@ -816,7 +818,21 @@ func formatLogTimePtr(t *time.Time) string {
 	return formatLogTime(*t)
 }
 
-var capyNoProgressTimeout = 90 * time.Second
+func calculateTokensPerSecond(record UsageRecord) float64 {
+	if record.OutputTokens <= 0 {
+		return 0
+	}
+	durationMS := record.LatencyMS
+	if record.Streaming && record.CompletionLatencyMS >= 100 {
+		durationMS = record.CompletionLatencyMS
+	}
+	if durationMS <= 0 {
+		return 0
+	}
+	return math.Round(float64(record.OutputTokens)*1000/float64(durationMS)*100) / 100
+}
+
+var capyNoProgressTimeout = 180 * time.Second
 var capyPollInterval = 350 * time.Millisecond
 
 func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func(), bufferContent bool, state *requestState) (capyRunResult, *capyRunError) {
@@ -983,6 +999,9 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 				if contextLengthErrorText(code) || contextLengthErrorText(message) {
 					code = "context_length_exceeded"
 				}
+				if deviceOfflineErrorText(code) || deviceOfflineErrorText(message) {
+					return result, &capyRunError{Status: http.StatusServiceUnavailable, Code: "device_offline", Message: "Capy device is offline; retry or switch account", Retryable: true}
+				}
 				return result, &capyRunError{Status: mapCapyErrorStatus(code), Code: capyErrorCode(code), Message: message, Retryable: payload.Retryable}
 			}
 			if finalSeen {
@@ -1137,12 +1156,25 @@ func contextLengthErrorText(value string) bool {
 	return false
 }
 
+func deviceOfflineErrorText(value string) bool {
+	lower := strings.ToLower(value)
+	for _, marker := range []string{"device is offline", "device offline", "device_offline"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Proxy) mapCapyError(err error) *capyRunError {
 	if errors.Is(err, context.DeadlineExceeded) || isTimeoutError(err) {
 		return &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy request timed out"}
 	}
 	if errors.Is(err, context.Canceled) {
 		return &capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"}
+	}
+	if deviceOfflineErrorText(err.Error()) {
+		return &capyRunError{Status: http.StatusServiceUnavailable, Code: "device_offline", Message: "Capy device is offline; retry or switch account"}
 	}
 	if contextLengthErrorText(err.Error()) {
 		return &capyRunError{Status: http.StatusBadRequest, Code: "context_length_exceeded", Message: err.Error()}
@@ -1305,7 +1337,7 @@ func isAccountRotationError(runErr *capyRunError) bool {
 		return false
 	}
 	switch runErr.Code {
-	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported":
+	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline":
 		return true
 	default:
 		return false
@@ -1327,6 +1359,10 @@ func (p *Proxy) recordAccountRotationError(accountID string, runErr *capyRunErro
 		p.markAccountRateLimited(accountID, runErr.Message)
 	case "model_tools_unsupported":
 		p.markAccountToolUnsupported(accountID, runErr.Message)
+	case "device_offline":
+		if p.devicePool != nil {
+			p.devicePool.Trigger()
+		}
 	}
 }
 

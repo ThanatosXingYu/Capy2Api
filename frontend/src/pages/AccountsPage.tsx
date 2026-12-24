@@ -3,7 +3,7 @@ import { AlertCircle, Download, Eye, FileWarning, KeyRound, Pause, Pencil, Play,
 import { Button, Chip, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, Pagination, Skeleton, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow, Textarea, Tooltip, useDisclosure } from '@heroui/react';
 import { EmptyState, PageShell } from '../components/PageShell';
 import { useToast } from '../components/Toast';
-import { apiFetch, type Account, type AccountCredentialImportResponse, type AccountJob, type AccountJobItem, type DevicePoolStatus, errorMessage, formatDateTime, formatTokens, jsonRequest } from '../api';
+import { apiFetch, apiStream, type Account, type AccountCredentialImportResponse, type AccountJob, type AccountJobItem, type DevicePoolStatus, errorMessage, formatDateTime, formatTokens, jsonRequest } from '../api';
 
 const statusMeta = {
   active: { label: '正常', color: 'success' as const },
@@ -22,6 +22,23 @@ function accountIsBanned(account: Account) {
 }
 
 type RefreshProgress = { label: string; detail?: string; current: number; total: number };
+
+type AccountSyncProgress = {
+  completed: number;
+  total: number;
+  succeeded: number;
+  failed: number;
+  id?: string;
+  name?: string;
+  error?: string;
+};
+
+type AccountSyncResult = {
+  total: number;
+  succeeded: number;
+  failed: number;
+  failures: Array<{ id: string; name: string; error: string }>;
+};
 
 function normalizeAccount(account: Account): Account {
   return {
@@ -532,17 +549,36 @@ export default function AccountsPage() {
     setBusy('sync:all');
     setRefreshProgress({ label: '正在一键刷新账号', detail: `正在并行刷新 ${total} 个账号（10 线程）`, current: 0, total });
     try {
-      const result = await apiFetch<{ total: number; succeeded: number; failed: number; failures: Array<{ id: string; name: string; error: string }> }>('/api/accounts/sync-all', jsonRequest('POST'));
-      setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${result.total}/${result.total}${result.failed ? ` · 失败 ${result.failed}` : ''}`, current: result.total, total: result.total });
+      let result: AccountSyncResult | null = null;
+      await apiStream<AccountSyncProgress | AccountSyncResult>('/api/accounts/sync-all', jsonRequest('POST'), (event, payload) => {
+        if (event === 'progress') {
+          const progress = payload as AccountSyncProgress;
+          const failedText = progress.failed ? ` · 失败 ${progress.failed}` : '';
+          const currentName = progress.name || progress.id || '';
+          setRefreshProgress({
+            label: '正在一键刷新账号',
+            detail: `已完成 ${progress.completed}/${progress.total}${failedText}${currentName ? ` · 最近完成：${currentName}` : ''}`,
+            current: progress.completed,
+            total: progress.total,
+          });
+        } else if (event === 'done') {
+          result = payload as AccountSyncResult;
+        }
+      });
+      const finalResult = result as AccountSyncResult | null;
+      if (!finalResult) {
+        throw new Error('刷新任务未返回完成结果');
+      }
+      setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${finalResult.total}/${finalResult.total}${finalResult.failed ? ` · 失败 ${finalResult.failed}` : ''}`, current: finalResult.total, total: finalResult.total });
       await load();
-      if (result.failed === 0) {
-        showToast('success', '一键刷新完成', `${result.total} 个账号已全部刷新成功`);
+      if (finalResult.failed === 0) {
+        showToast('success', '一键刷新完成', `${finalResult.total} 个账号已全部刷新成功`);
         return;
       }
-      const failedNames = result.failures.slice(0, 3).map((failure) => `“${failure.name || failure.id}”`).join('、');
-      const remaining = result.failures.length > 3 ? `等 ${result.failures.length} 个账号` : '';
-      const firstError = result.failures[0]?.error || '未知错误';
-      showToast('error', '一键刷新部分失败', `${result.succeeded} 个成功，${result.failed} 个失败；${failedNames}${remaining}：${firstError}`);
+      const failedNames = finalResult.failures.slice(0, 3).map((failure) => `“${failure.name || failure.id}”`).join('、');
+      const remaining = finalResult.failures.length > 3 ? `等 ${finalResult.failures.length} 个账号` : '';
+      const firstError = finalResult.failures[0]?.error || '未知错误';
+      showToast('error', '一键刷新部分失败', `${finalResult.succeeded} 个成功，${finalResult.failed} 个失败；${failedNames}${remaining}：${firstError}`);
     } catch (reason) {
       showToast('error', '一键刷新失败', errorMessage(reason, '请稍后重试'));
     } finally {
@@ -605,7 +641,8 @@ export default function AccountsPage() {
 
   const activeCount = accounts.filter((account) => account.enabled && account.status === 'active').length;
   const bannedCount = accounts.filter(accountIsBanned).length;
-  const deviceCount = accounts.reduce((sum, account) => sum + connectedDevices(account).length, 0);
+  const pausedCount = Math.max(0, accounts.length - activeCount - bannedCount);
+  const onlineDeviceAccountCount = accounts.filter((account) => connectedDevices(account).length > 0).length;
   const modelCount = new Set(accounts.flatMap((account) => account.models.map((model) => model.id))).size;
   const batchBusy = busy === 'sync:all' || busy === 'delete:banned';
   const runningJob = jobs.find((job) => job.status === 'running') || null;
@@ -701,12 +738,13 @@ export default function AccountsPage() {
         ) : null}
       </section>
 
-      <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
-        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已连接账号</p><p className="mt-1 text-xl font-semibold text-zinc-900">{accounts.length}</p></div>
-        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">当前可调度</p><p className="mt-1 text-xl font-semibold text-emerald-600">{activeCount}</p></div>
-        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已配对在线设备</p><p className="mt-1 text-xl font-semibold text-blue-600">{deviceCount}</p></div>
-        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已封禁账号</p><p className="mt-1 text-xl font-semibold text-red-600">{bannedCount}</p></div>
-        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">可用模型</p><p className="mt-1 text-xl font-semibold text-zinc-900">{modelCount}</p></div>
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">总账号</p><p className="mt-1 text-xl font-semibold text-zinc-900">{accounts.length}</p><p className="mt-1 text-[11px] text-zinc-400">可调用 + 已封禁 + 已暂停/异常</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">可调用账号</p><p className="mt-1 text-xl font-semibold text-emerald-600">{activeCount}</p><p className="mt-1 text-[11px] text-zinc-400">已启用且状态正常</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已封禁账号</p><p className="mt-1 text-xl font-semibold text-red-600">{bannedCount}</p><p className="mt-1 text-[11px] text-zinc-400">封禁或账号被停用</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">已暂停/异常</p><p className="mt-1 text-xl font-semibold text-amber-600">{pausedCount}</p><p className="mt-1 text-[11px] text-zinc-400">暂停、异常或未启用</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">在线设备账号</p><p className="mt-1 text-xl font-semibold text-blue-600">{onlineDeviceAccountCount}</p><p className="mt-1 text-[11px] text-zinc-400">至少一个设备在线</p></div>
+        <div className="rounded-lg border border-zinc-200 bg-white px-5 py-4"><p className="text-xs text-zinc-500">可用模型</p><p className="mt-1 text-xl font-semibold text-zinc-900">{modelCount}</p><p className="mt-1 text-[11px] text-zinc-400">账号已同步模型去重</p></div>
       </section>
 
       <section className="overflow-hidden rounded-lg border border-zinc-200 bg-white">

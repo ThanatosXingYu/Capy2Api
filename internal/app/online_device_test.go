@@ -178,3 +178,86 @@ func TestHandleAccountSyncAll(t *testing.T) {
 		t.Fatalf("sync-all result = %+v, want total=2 succeeded=2 failed=0", result)
 	}
 }
+
+func TestHandleAccountSyncAllStreamsProgress(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.importAccountWithCookie("test-cookie-2")
+	request := httptest.NewRequest(http.MethodPost, "/api/accounts/sync-all", nil)
+	request.Header.Set("Accept", "text/event-stream")
+	recorder := httptest.NewRecorder()
+	env.handler.HandleAccountSyncAll(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("sync-all status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if contentType := recorder.Header().Get("Content-Type"); !strings.Contains(contentType, "text/event-stream") {
+		t.Fatalf("sync-all content-type = %q, want text/event-stream", contentType)
+	}
+	var progress []accountSyncProgress
+	var done *accountSyncResponse
+	for _, block := range strings.Split(strings.TrimSpace(recorder.Body.String()), "\n\n") {
+		var event, data string
+		for _, line := range strings.Split(block, "\n") {
+			if strings.HasPrefix(line, "event: ") {
+				event = strings.TrimPrefix(line, "event: ")
+			}
+			if strings.HasPrefix(line, "data: ") {
+				data = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		switch event {
+		case "progress":
+			var item accountSyncProgress
+			if err := json.Unmarshal([]byte(data), &item); err != nil {
+				t.Fatalf("decode progress %q: %v", data, err)
+			}
+			progress = append(progress, item)
+		case "done":
+			var item accountSyncResponse
+			if err := json.Unmarshal([]byte(data), &item); err != nil {
+				t.Fatalf("decode done %q: %v", data, err)
+			}
+			done = &item
+		}
+	}
+	if len(progress) != 2 {
+		t.Fatalf("progress events = %d, want 2; body = %s", len(progress), recorder.Body.String())
+	}
+	for index, item := range progress {
+		if item.Completed != index+1 || item.Total != 2 {
+			t.Fatalf("progress[%d] = %+v, want completed=%d total=2", index, item, index+1)
+		}
+	}
+	if done == nil || done.Total != 2 || done.Succeeded != 2 || done.Failed != 0 {
+		t.Fatalf("done event = %+v, want total=2 succeeded=2 failed=0", done)
+	}
+}
+
+func TestMapCapyErrorDeviceOffline(t *testing.T) {
+	proxy := &Proxy{}
+	mapped := proxy.mapCapyError(errors.New("This device is offline"))
+	if mapped.Status != http.StatusServiceUnavailable || mapped.Code != "device_offline" {
+		t.Fatalf("device offline mapping = %+v, want 503 device_offline", mapped)
+	}
+	if !isAccountRotationError(mapped) {
+		t.Fatalf("device offline error should trigger account rotation")
+	}
+}
+
+func TestCalculateTokensPerSecond(t *testing.T) {
+	cases := []struct {
+		name   string
+		record UsageRecord
+		want   float64
+	}{
+		{name: "non-streaming uses total latency", record: UsageRecord{OutputTokens: 100, LatencyMS: 2000}, want: 50},
+		{name: "streaming uses completion latency", record: UsageRecord{OutputTokens: 100, LatencyMS: 2000, CompletionLatencyMS: 500, Streaming: true}, want: 200},
+		{name: "streaming tiny completion falls back to total latency", record: UsageRecord{OutputTokens: 100, LatencyMS: 1000, CompletionLatencyMS: 1, Streaming: true}, want: 100},
+		{name: "zero output tokens", record: UsageRecord{OutputTokens: 0, LatencyMS: 1000}, want: 0},
+	}
+	for _, tc := range cases {
+		if got := calculateTokensPerSecond(tc.record); got != tc.want {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

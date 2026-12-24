@@ -261,8 +261,10 @@ export interface AuditRecordSummary {
   completion_latency_ms?: number;
   input_tokens: number;
   output_tokens: number;
+  tokens_per_second?: number;
   cached_tokens?: number;
   reasoning_tokens?: number;
+  outcome?: string;
   streaming: boolean;
   has_request_body: boolean;
   has_response_body: boolean;
@@ -395,6 +397,70 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   }
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+export async function apiStream<T>(
+  path: string,
+  init: RequestInit,
+  onEvent: (event: string, data: T) => void,
+): Promise<void> {
+  const headers = new Headers(init.headers);
+  headers.set('Accept', 'text/event-stream');
+  const response = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  if (!response.ok) {
+    let message = `请求失败 (${response.status})`;
+    try {
+      const body = (await response.json()) as { error?: string; message?: string };
+      message = body.error || body.message || message;
+    } catch {
+      // Keep the status-based fallback.
+    }
+    if (response.status === 401 && !path.startsWith('/api/auth/')) {
+      window.dispatchEvent(new Event('capy2api:unauthorized'));
+    }
+    throw new APIError(message, response.status);
+  }
+  if (!response.body) {
+    throw new APIError('浏览器不支持流式响应', 0);
+  }
+  const contentType = response.headers.get('Content-Type') || '';
+  if (contentType.includes('application/json')) {
+    onEvent('done', (await response.json()) as T);
+    return;
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  const dispatch = (block: string) => {
+    let event = 'message';
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith('event:')) event = line.slice(6).trim();
+      else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+    }
+    if (dataLines.length === 0) return;
+    let data: T;
+    try {
+      data = JSON.parse(dataLines.join('\n')) as T;
+    } catch {
+      return;
+    }
+    onEvent(event, data);
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const block = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      if (block.trim()) dispatch(block);
+      boundary = buffer.indexOf('\n\n');
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) dispatch(buffer);
 }
 
 export function jsonRequest(method: string, body?: unknown): RequestInit {
