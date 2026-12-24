@@ -29,9 +29,12 @@ type fakeCapyEnv struct {
 	proxy   *Proxy
 	handler *API
 
-	mu          sync.Mutex
-	jamPayloads []map[string]any
-	eventMode   string
+	mu            sync.Mutex
+	jamPayloads   []map[string]any
+	eventMode     string
+	assistantText string
+	suspendUser1  bool
+	quotaUser1    bool
 }
 
 func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
@@ -40,32 +43,50 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 
 	clerkMux := http.NewServeMux()
 	clerkMux.HandleFunc("/v1/client", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Cookie") != "__client=test-cookie" {
+		sessionID, userID, firstName, lastName, email := "", "", "", "", ""
+		switch r.Header.Get("Cookie") {
+		case "__client=test-cookie":
+			sessionID, userID, firstName, lastName, email = "sess_1", "user_1", "Test", "User", "test@example.com"
+		case "__client=test-cookie-2":
+			sessionID, userID, firstName, lastName, email = "sess_2", "user_2", "Test2", "User2", "test2@example.com"
+		default:
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "invalid session"})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"response": map[string]any{
 				"sessions": []any{map[string]any{
-					"id": "sess_1", "status": "active",
+					"id": sessionID, "status": "active",
 					"user": map[string]any{
-						"id": "user_1", "first_name": "Test", "last_name": "User",
-						"email_addresses": []any{map[string]any{"email_address": "test@example.com"}},
+						"id": userID, "first_name": firstName, "last_name": lastName,
+						"email_addresses": []any{map[string]any{"email_address": email}},
 					},
 				}},
 			},
 		})
 	})
 	clerkMux.HandleFunc("/v1/client/sessions/sess_1/tokens", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"jwt": fakeJWT(time.Now().Add(time.Hour))})
+		writeJSON(w, http.StatusOK, map[string]any{"jwt": fakeJWTFor("user_1", time.Now().Add(time.Hour))})
+	})
+	clerkMux.HandleFunc("/v1/client/sessions/sess_2/tokens", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"jwt": fakeJWTFor("user_2", time.Now().Add(time.Hour))})
 	})
 	env.clerk = httptest.NewServer(clerkMux)
 	t.Cleanup(env.clerk.Close)
 
 	apiMux := http.NewServeMux()
 	apiMux.HandleFunc("/app/me", func(w http.ResponseWriter, r *http.Request) {
+		subject := fakeJWTSubject(r)
+		email := "test@example.com"
+		firstName := "Test"
+		lastName := "User"
+		if subject == "user_2" {
+			email = "test2@example.com"
+			firstName = "Test2"
+			lastName = "User2"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"id": "user_1", "email": "test@example.com", "firstName": "Test", "lastName": "User",
+			"id": subject, "email": email, "firstName": firstName, "lastName": lastName,
 			"preferences": map[string]any{"preferredOrgId": "org_1", "timeZone": "Asia/Shanghai"},
 		})
 	})
@@ -112,6 +133,18 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			http.NotFound(w, r)
 			return
 		}
+		env.mu.Lock()
+		suspend := env.suspendUser1
+		quota := env.quotaUser1
+		env.mu.Unlock()
+		if suspend && fakeJWTSubject(r) == "user_1" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"code": "capy/AccountSuspended", "message": "Account suspended"})
+			return
+		}
+		if quota && fakeJWTSubject(r) == "user_1" {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"code": "capy/InsufficientCredits", "message": "Not enough credits"})
+			return
+		}
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "bad payload"})
@@ -129,6 +162,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		}
 		env.mu.Lock()
 		mode := env.eventMode
+		assistantText := env.assistantText
 		env.mu.Unlock()
 		items := []any{
 			map[string]any{
@@ -137,7 +171,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 			},
 		}
 		switch mode {
-		case "insufficient_credits", "region_unsupported", "model_rejected":
+		case "insufficient_credits", "region_unsupported", "model_rejected", "context_length":
 			code := "insufficient_credits"
 			message := "Not enough credits"
 			if mode == "region_unsupported" {
@@ -148,18 +182,26 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				code = "ModelSelection.Rejected"
 				message = "Model rejected"
 			}
+			if mode == "context_length" {
+				code = "context_length_exceeded"
+				message = "context length exceeded"
+			}
 			items = append(items, map[string]any{
 				"id": "evt_2", "jamId": "jam_1", "kind": "error", "state": "failed",
 				"payload":   map[string]any{"code": code, "message": message, "retryable": false},
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
 		default:
+			text := "HELLO"
+			if assistantText != "" {
+				text = assistantText
+			}
 			items = append(items, map[string]any{
 				"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
 				"payload": map[string]any{
 					"blocks": []any{
 						map[string]any{"id": "b1", "type": "thinking", "text": "thinking..."},
-						map[string]any{"id": "b2", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "final", "text": "HELLO"}},
+						map[string]any{"id": "b2", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "final", "text": text}},
 					},
 					"stopReason": "tool_use",
 					"usage": map[string]any{
@@ -209,14 +251,58 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 }
 
 func fakeJWT(expiresAt time.Time) string {
+	return fakeJWTFor("user_1", expiresAt)
+}
+
+func fakeJWTFor(subject string, expiresAt time.Time) string {
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
-	payload, _ := json.Marshal(map[string]any{"exp": expiresAt.Unix(), "sub": "user_1"})
+	payload, _ := json.Marshal(map[string]any{"exp": expiresAt.Unix(), "sub": subject})
 	return header + "." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
+}
+
+func fakeJWTSubject(request *http.Request) string {
+	header := strings.TrimSpace(request.Header.Get("Authorization"))
+	if !strings.HasPrefix(strings.ToLower(header), "bearer ") {
+		return ""
+	}
+	parts := strings.Split(strings.TrimSpace(header[7:]), ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ""
+	}
+	var claims struct {
+		Subject string `json:"sub"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return ""
+	}
+	return claims.Subject
 }
 
 func (e *fakeCapyEnv) setEventMode(mode string) {
 	e.mu.Lock()
 	e.eventMode = mode
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setAssistantText(text string) {
+	e.mu.Lock()
+	e.assistantText = text
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setSuspendUser1(suspend bool) {
+	e.mu.Lock()
+	e.suspendUser1 = suspend
+	e.mu.Unlock()
+}
+
+func (e *fakeCapyEnv) setQuotaUser1(quota bool) {
+	e.mu.Lock()
+	e.quotaUser1 = quota
 	e.mu.Unlock()
 }
 
@@ -230,8 +316,13 @@ func (e *fakeCapyEnv) lastJamPayload() map[string]any {
 }
 
 func (e *fakeCapyEnv) importAccount() AccountView {
+	return e.importAccountWithCookie("test-cookie")
+}
+
+func (e *fakeCapyEnv) importAccountWithCookie(cookie string) AccountView {
 	e.t.Helper()
-	request := httptest.NewRequest(http.MethodPost, "/api/accounts/login-import", strings.NewReader(`{"name":"Test Account","cookie":"test-cookie"}`))
+	body, _ := json.Marshal(map[string]any{"name": "Test Account", "cookie": cookie})
+	request := httptest.NewRequest(http.MethodPost, "/api/accounts/login-import", bytes.NewReader(body))
 	recorder := httptest.NewRecorder()
 	e.handler.HandleAccountLoginImport(recorder, request)
 	if recorder.Code != http.StatusOK {
@@ -625,10 +716,17 @@ func TestProxyResponsesAndErrorMapping(t *testing.T) {
 		t.Fatalf("unexpected responses envelope: %+v", response)
 	}
 	output, _ := response["output"].([]any)
-	if len(output) != 1 {
+	var message map[string]any
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "message" {
+			message = item
+			break
+		}
+	}
+	if message == nil {
 		t.Fatalf("unexpected responses output: %+v", output)
 	}
-	message, _ := output[0].(map[string]any)
 	content, _ := message["content"].([]any)
 	part, _ := content[0].(map[string]any)
 	if part["text"] != "HELLO" {

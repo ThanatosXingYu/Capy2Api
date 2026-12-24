@@ -168,9 +168,21 @@ func (r *ModelRouter) Resolve(requested string, key APIKey) (ModelRoute, error) 
 }
 
 func (r *ModelRouter) ResolveWithStrategy(requested string, key APIKey, strategy string) (ModelRoute, error) {
+	routes, err := r.ResolveCandidatesWithStrategy(requested, key, strategy)
+	if err != nil {
+		return ModelRoute{}, err
+	}
+	return routes[0], nil
+}
+
+func (r *ModelRouter) ResolveCandidates(requested string, key APIKey) ([]ModelRoute, error) {
+	return r.ResolveCandidatesWithStrategy(requested, key, normalizeRouteStrategy(key.RouteStrategy))
+}
+
+func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey, strategy string) ([]ModelRoute, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
-		return ModelRoute{}, errors.New("model is required")
+		return nil, errors.New("model is required")
 	}
 	var selected *ModelView
 	for _, model := range r.Catalog() {
@@ -181,10 +193,10 @@ func (r *ModelRouter) ResolveWithStrategy(requested string, key APIKey, strategy
 		}
 	}
 	if selected == nil {
-		return ModelRoute{}, errors.New("model is not available")
+		return nil, errors.New("model is not available")
 	}
 	if len(key.AllowedModels) > 0 && !containsString(key.AllowedModels, requested) && !containsString(key.AllowedModels, selected.Upstream) && !containsString(key.AllowedModels, selected.Alias) {
-		return ModelRoute{}, errors.New("API key is not allowed to use this model")
+		return nil, errors.New("API key is not allowed to use this model")
 	}
 	var candidates []modelCandidate
 	for _, accountView := range r.store.Accounts() {
@@ -203,7 +215,7 @@ func (r *ModelRouter) ResolveWithStrategy(requested string, key APIKey, strategy
 		}
 	}
 	if len(candidates) == 0 {
-		return ModelRoute{}, errors.New("no active account is available for this model")
+		return nil, errors.New("no active account is available for this model")
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].account.ConsecutiveErr < candidates[j].account.ConsecutiveErr
@@ -244,12 +256,36 @@ func (r *ModelRouter) ResolveWithStrategy(requested string, key APIKey, strategy
 	} else {
 		index = randomCandidateIndex(len(candidates))
 	}
-	choice := candidates[index]
-	return ModelRoute{
-		Requested: requested, Upstream: selected.Upstream, Alias: selected.Alias,
-		ResponsesChatCompat: selected.ResponsesChatCompat,
-		Model:               choice.model, Account: choice.account,
-	}, nil
+	order := make([]int, 0, len(candidates))
+	order = append(order, index)
+	for candidateIndex := range candidates {
+		if candidateIndex != index {
+			order = append(order, candidateIndex)
+		}
+	}
+	routes := make([]ModelRoute, 0, len(order))
+	for _, candidateIndex := range order {
+		choice := candidates[candidateIndex]
+		routes = append(routes, ModelRoute{
+			Requested: requested, Upstream: selected.Upstream, Alias: selected.Alias,
+			ResponsesChatCompat: selected.ResponsesChatCompat,
+			Model:               choice.model, Account: choice.account,
+		})
+	}
+	return routes, nil
+}
+
+func (r *ModelRouter) RememberAPIKeyRoute(keyID, model, accountID string) {
+	keyID = strings.TrimSpace(keyID)
+	model = strings.TrimSpace(model)
+	accountID = strings.TrimSpace(accountID)
+	if keyID == "" || model == "" || accountID == "" {
+		return
+	}
+	r.mu.Lock()
+	r.bindings[routeBindingKey{APIKeyID: keyID, Model: model}] = accountID
+	r.mu.Unlock()
+	_ = r.store.SetAPIKeyRouteBinding(keyID, model, accountID)
 }
 
 func leastUsedCandidateIndex(candidates []modelCandidate, assignments map[string]string, offset int) int {

@@ -26,10 +26,11 @@ type chatCompletion struct {
 	Choices []struct {
 		Index   int `json:"index"`
 		Message struct {
-			Role      string         `json:"role"`
-			Content   any            `json:"content"`
-			Refusal   any            `json:"refusal"`
-			ToolCalls []chatToolCall `json:"tool_calls"`
+			Role             string         `json:"role"`
+			Content          any            `json:"content"`
+			Refusal          any            `json:"refusal"`
+			ReasoningContent string         `json:"reasoning_content"`
+			ToolCalls        []chatToolCall `json:"tool_calls"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -194,7 +195,7 @@ func responsesItemsToMessages(items []any) ([]any, error) {
 		switch itemType {
 		case "function_call":
 			name, _ := item["name"].(string)
-			arguments, _ := item["arguments"].(string)
+			arguments := responsesArgumentsString(item["arguments"])
 			callID, _ := item["call_id"].(string)
 			if name == "" || callID == "" {
 				return nil, errors.New("function_call input items require name and call_id")
@@ -213,8 +214,10 @@ func responsesItemsToMessages(items []any) ([]any, error) {
 				"role": "tool", "tool_call_id": callID, "content": stringifyContent(item["output"]),
 			})
 		case "reasoning":
-			// Reasoning items are model-internal context and have no Chat Completions equivalent.
-			continue
+			flushCalls()
+			if message := responsesReasoningToChat(item); message != nil {
+				messages = append(messages, message)
+			}
 		case "message", "":
 			flushCalls()
 			role, _ := item["role"].(string)
@@ -235,6 +238,50 @@ func responsesItemsToMessages(items []any) ([]any, error) {
 	}
 	flushCalls()
 	return messages, nil
+}
+
+func responsesArgumentsString(value any) string {
+	if text, ok := value.(string); ok {
+		return text
+	}
+	if value == nil {
+		return "{}"
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return string(encoded)
+}
+
+func responsesReasoningToChat(item map[string]any) map[string]any {
+	parts := make([]string, 0, 4)
+	appendText := func(value any) {
+		items, ok := value.([]any)
+		if !ok {
+			return
+		}
+		for _, raw := range items {
+			part, _ := raw.(map[string]any)
+			if text, _ := part["text"].(string); strings.TrimSpace(text) != "" {
+				parts = append(parts, text)
+			}
+		}
+	}
+	appendText(item["content"])
+	appendText(item["summary"])
+	encrypted, _ := item["encrypted_content"].(string)
+	if len(parts) == 0 && strings.TrimSpace(encrypted) == "" {
+		return nil
+	}
+	message := map[string]any{"role": "assistant", "content": nil}
+	if len(parts) > 0 {
+		message["reasoning_content"] = strings.Join(parts, "\n")
+	}
+	if strings.TrimSpace(encrypted) != "" {
+		message["encrypted_content"] = encrypted
+	}
+	return message
 }
 
 func responsesContentToChat(content any) (any, error) {
@@ -312,7 +359,12 @@ func responsesToolsToChat(tools []any) ([]any, error) {
 
 func responsesToolChoiceToChat(choice any) (any, error) {
 	if value, ok := choice.(string); ok {
-		return value, nil
+		switch value {
+		case "auto", "none", "required":
+			return value, nil
+		default:
+			return nil, fmt.Errorf("tool_choice %q is not supported by the Responses-to-Chat compatibility layer", value)
+		}
 	}
 	object, ok := choice.(map[string]any)
 	if !ok {
@@ -376,6 +428,9 @@ func chatResponseToResponses(body []byte, model string, context *responsesCompat
 			status = "incomplete"
 			incompleteDetails = map[string]any{"reason": "content_filter"}
 		}
+		if reasoning := strings.TrimSpace(choice.Message.ReasoningContent); reasoning != "" {
+			outputs = append(outputs, responseReasoningItem(randomID("rs"), reasoning))
+		}
 		if text := chatContentText(choice.Message.Content); text != "" || len(choice.Message.ToolCalls) == 0 {
 			outputs = append(outputs, responseMessageItem(randomID("msg"), status, text))
 		}
@@ -401,6 +456,14 @@ func responseMessageItem(id, status, text string) map[string]any {
 		"content": []any{map[string]any{
 			"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{},
 		}},
+	}
+}
+
+func responseReasoningItem(id, text string) map[string]any {
+	return map[string]any{
+		"id": id, "type": "reasoning", "status": "completed",
+		"summary": []any{map[string]any{"type": "summary_text", "text": text}},
+		"content": []any{map[string]any{"type": "reasoning_text", "text": text}},
 	}
 }
 
@@ -451,20 +514,28 @@ func responsesUsage(usage tokenUsage) map[string]any {
 }
 
 type responsesStreamState struct {
-	context      *responsesCompatContext
-	model        string
-	responseID   string
-	created      int64
-	sequence     int64
-	started      bool
-	message      *responsesStreamMessage
-	tools        map[int]*responsesStreamTool
-	outputCount  int
-	usage        tokenUsage
-	finishReason string
+	context       *responsesCompatContext
+	model         string
+	responseID    string
+	created       int64
+	sequence      int64
+	started       bool
+	message       *responsesStreamMessage
+	reasoning     *responsesStreamReasoning
+	tools         map[int]*responsesStreamTool
+	outputCount   int
+	nextToolIndex int
+	usage         tokenUsage
+	finishReason  string
 }
 
 type responsesStreamMessage struct {
+	id          string
+	outputIndex int
+	text        strings.Builder
+}
+
+type responsesStreamReasoning struct {
 	id          string
 	outputIndex int
 	text        strings.Builder
@@ -614,6 +685,54 @@ func (s *responsesStreamState) addText(w io.Writer, flusher http.Flusher, delta 
 	})
 }
 
+func (s *responsesStreamState) addReasoning(w io.Writer, flusher http.Flusher, delta string) error {
+	if delta == "" {
+		return nil
+	}
+	if s.reasoning == nil {
+		s.reasoning = &responsesStreamReasoning{id: randomID("rs"), outputIndex: s.outputCount}
+		s.outputCount++
+		item := map[string]any{
+			"id": s.reasoning.id, "type": "reasoning", "status": "in_progress",
+			"summary": []any{}, "content": []any{},
+		}
+		if err := s.event(w, flusher, "response.output_item.added", map[string]any{"output_index": s.reasoning.outputIndex, "item": item}); err != nil {
+			return err
+		}
+	}
+	s.reasoning.text.WriteString(delta)
+	return s.event(w, flusher, "response.reasoning_text.delta", map[string]any{
+		"item_id": s.reasoning.id, "output_index": s.reasoning.outputIndex, "content_index": 0, "delta": delta,
+	})
+}
+
+func (s *responsesStreamState) addCompleteToolCall(w io.Writer, flusher http.Flusher, call chatToolCall) error {
+	callID := call.ID
+	if callID == "" {
+		callID = randomID("call")
+	}
+	tool := &responsesStreamTool{
+		id: randomID("fc"), callID: callID, name: call.Function.Name, outputIndex: s.outputCount,
+	}
+	s.outputCount++
+	s.tools[s.nextToolIndex] = tool
+	s.nextToolIndex++
+	item := map[string]any{
+		"id": tool.id, "type": "function_call", "status": "in_progress", "call_id": tool.callID,
+		"name": tool.name, "arguments": "",
+	}
+	if err := s.event(w, flusher, "response.output_item.added", map[string]any{"output_index": tool.outputIndex, "item": item}); err != nil {
+		return err
+	}
+	if call.Function.Arguments == "" {
+		return nil
+	}
+	tool.arguments.WriteString(call.Function.Arguments)
+	return s.event(w, flusher, "response.function_call_arguments.delta", map[string]any{
+		"item_id": tool.id, "output_index": tool.outputIndex, "delta": call.Function.Arguments,
+	})
+}
+
 func (s *responsesStreamState) addToolCall(w io.Writer, flusher http.Flusher, delta chatToolCall) error {
 	tool := s.tools[delta.Index]
 	if tool == nil {
@@ -664,6 +783,19 @@ func (s *responsesStreamState) finish(w io.Writer, flusher http.Flusher) error {
 		incompleteDetails = map[string]any{"reason": "content_filter"}
 	}
 	outputs := make([]indexedOutput, 0, s.outputCount)
+	if s.reasoning != nil {
+		text := s.reasoning.text.String()
+		if err := s.event(w, flusher, "response.reasoning_text.done", map[string]any{
+			"item_id": s.reasoning.id, "output_index": s.reasoning.outputIndex, "content_index": 0, "text": text,
+		}); err != nil {
+			return err
+		}
+		item := responseReasoningItem(s.reasoning.id, text)
+		if err := s.event(w, flusher, "response.output_item.done", map[string]any{"output_index": s.reasoning.outputIndex, "item": item}); err != nil {
+			return err
+		}
+		outputs = append(outputs, indexedOutput{index: s.reasoning.outputIndex, item: item})
+	}
 	if s.message != nil {
 		text := s.message.text.String()
 		part := map[string]any{"type": "output_text", "text": text, "annotations": []any{}, "logprobs": []any{}}
