@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/cdproto/input"
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/cdproto/page"
@@ -47,6 +48,10 @@ func generateAccountPassword() (string, error) {
 }
 
 func (s *RegistrationService) RegisterAccount(ctx context.Context, email, password, name, note string) (AccountView, error) {
+	return s.RegisterAccountWithProxies(ctx, email, password, name, note, "", "")
+}
+
+func (s *RegistrationService) RegisterAccountWithProxies(ctx context.Context, email, password, name, note, signupProxy, accountProxy string) (AccountView, error) {
 	email = strings.TrimSpace(email)
 	if email == "" {
 		return AccountView{}, errors.New("邮箱地址不能为空")
@@ -58,11 +63,18 @@ func (s *RegistrationService) RegisterAccount(ctx context.Context, email, passwo
 		}
 		password = generated
 	}
+	if strings.TrimSpace(signupProxy) != "" {
+		ctx = withProxyOverride(ctx, signupProxy)
+	}
 	clientCookie, err := s.registerWithBrowser(ctx, email, password)
 	if err != nil {
 		return AccountView{}, err
 	}
-	return s.importClientCookie(ctx, email, password, clientCookie, name, note)
+	importCtx := ctx
+	if strings.TrimSpace(accountProxy) != "" {
+		importCtx = withProxyOverride(importCtx, accountProxy)
+	}
+	return s.importClientCookie(importCtx, email, password, clientCookie, name, note)
 }
 
 func (s *RegistrationService) ImportWithPassword(ctx context.Context, email, password, name, note string) (AccountView, error) {
@@ -723,67 +735,141 @@ func resolveBrowserRemoteURL(raw string) (string, error) {
 	return parsed.String(), nil
 }
 
+func browserHeadlessEnabled() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("CAPY2API_BROWSER_HEADLESS")))
+	return value != "0" && value != "false" && value != "no"
+}
+
+func browserLocalEnabled() bool {
+	value := strings.ToLower(strings.TrimSpace(os.Getenv("CAPY2API_BROWSER_LOCAL")))
+	return value == "1" || value == "true" || value == "yes"
+}
+
+func findRemotePageTarget(baseURL string) (string, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	response, err := client.Get(strings.TrimRight(baseURL, "/") + "/json/list")
+	if err != nil {
+		return "", fmt.Errorf("读取浏览器目标列表失败: %w", err)
+	}
+	defer response.Body.Close()
+	var targets []struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	}
+	if err := json.NewDecoder(response.Body).Decode(&targets); err != nil {
+		return "", fmt.Errorf("解析浏览器目标列表失败: %w", err)
+	}
+	fallback := ""
+	for _, item := range targets {
+		if item.Type != "page" || item.ID == "" {
+			continue
+		}
+		if item.URL == "about:blank" {
+			return item.ID, nil
+		}
+		if fallback == "" {
+			fallback = item.ID
+		}
+	}
+	if fallback != "" {
+		return fallback, nil
+	}
+	return "", errors.New("未找到可复用的浏览器页面目标")
+}
+
 func newBrowserContext(parent context.Context, snapshot ConfigSnapshot, proxyOverride string) (context.Context, func(), error) {
-	var allocCtx context.Context
-	var allocCancel context.CancelFunc
-	var userDataDir string
-	cleanup := func() {}
 	proxy := strings.TrimSpace(proxyOverride)
 	if proxy == "" {
 		proxy = strings.TrimSpace(snapshot.ProxyURL)
 	}
-	if remote := strings.TrimSpace(snapshot.BrowserRemoteURL); remote != "" {
+	headless := browserHeadlessEnabled()
+	if remote := strings.TrimSpace(snapshot.BrowserRemoteURL); remote != "" && !browserLocalEnabled() {
 		resolved, err := resolveBrowserRemoteURL(remote)
 		if err != nil {
 			return nil, nil, err
 		}
-		allocCtx, allocCancel = chromedp.NewRemoteAllocator(parent, resolved)
-	} else {
-		browserPath := strings.TrimSpace(snapshot.BrowserPath)
-		if browserPath == "" {
-			browserPath = findBrowserExecutable()
+		allocCtx, allocCancel := chromedp.NewRemoteAllocator(parent, resolved)
+		if strings.TrimSpace(os.Getenv("CAPY2API_BROWSER_REUSE_TARGET")) != "" {
+			targetID, err := findRemotePageTarget(resolved)
+			if err != nil {
+				allocCancel()
+				return nil, nil, err
+			}
+			browserCtx, browserCancel := chromedp.NewContext(allocCtx, chromedp.WithTargetID(target.ID(targetID)))
+			cleanup := func() {
+				browserCancel()
+				allocCancel()
+			}
+			return browserCtx, cleanup, nil
 		}
-		if browserPath == "" {
-			return nil, nil, errors.New("未找到可用的 Chrome/Chromium，请安装浏览器或在系统设置中配置浏览器路径/远程调试地址")
-		}
-		dir, err := os.MkdirTemp("", "capy2api-browser-*")
-		if err != nil {
-			return nil, nil, err
-		}
-		userDataDir = dir
-		options := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
-		options = append(options,
-			chromedp.ExecPath(browserPath),
-			chromedp.Flag("headless", false),
-			chromedp.Flag("no-sandbox", true),
-			chromedp.Flag("disable-dev-shm-usage", true),
-			chromedp.Flag("disable-gpu", true),
-			chromedp.Flag("no-first-run", true),
-			chromedp.Flag("no-default-browser-check", true),
-			chromedp.Flag("window-size", "1280,900"),
-			chromedp.Flag("disable-blink-features", "AutomationControlled"),
-			chromedp.UserDataDir(userDataDir),
-		)
+		contextOptions := []chromedp.ContextOption{chromedp.WithNewBrowserContext()}
 		if proxy != "" {
-			options = append(options, chromedp.Flag("proxy-server", proxy))
-		} else {
-			options = append(options, chromedp.Flag("no-proxy-server", true))
+			contextOptions = []chromedp.ContextOption{chromedp.WithNewBrowserContext(func(params *target.CreateBrowserContextParams) *target.CreateBrowserContextParams {
+				return params.WithProxyServer(proxy)
+			})}
 		}
-		allocCtx, allocCancel = chromedp.NewExecAllocator(parent, options...)
+		browserCtx, browserCancel := chromedp.NewContext(allocCtx, contextOptions...)
+		cleanup := func() {
+			browserCancel()
+			allocCancel()
+		}
+		return browserCtx, cleanup, nil
 	}
-	contextOptions := []chromedp.ContextOption{chromedp.WithNewBrowserContext()}
+	browserPath := strings.TrimSpace(snapshot.BrowserPath)
+	if browserPath == "" {
+		browserPath = findBrowserExecutable()
+	}
+	if browserPath == "" {
+		return nil, nil, errors.New("未找到可用的 Chrome/Chromium，请安装浏览器或在系统设置中配置浏览器路径/远程调试地址")
+	}
+	userDataDir, err := os.MkdirTemp("", "capy2api-browser-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	options := append([]chromedp.ExecAllocatorOption{}, chromedp.DefaultExecAllocatorOptions[:]...)
+	if headless {
+		options = append(options, chromedp.Flag("headless", "new"))
+	} else {
+		options = append(options, chromedp.Flag("headless", false))
+	}
+	options = append(options,
+		chromedp.ExecPath(browserPath),
+		chromedp.Flag("enable-automation", false),
+		chromedp.Flag("lang", "en-US"),
+		chromedp.Flag("disable-features", "Translate,TranslateUI"),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("disable-dev-shm-usage", true),
+		chromedp.Flag("no-first-run", true),
+		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("window-size", "1280,1000"),
+		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+		chromedp.UserDataDir(userDataDir),
+	)
+	if ua := strings.TrimSpace(snapshot.UserAgent); ua != "" {
+		options = append(options, chromedp.Flag("user-agent", ua))
+	}
+	if runtime.GOOS == "linux" {
+		options = append(options, chromedp.Flag("disable-gpu", true))
+	}
 	if proxy != "" {
-		contextOptions = []chromedp.ContextOption{chromedp.WithNewBrowserContext(func(params *target.CreateBrowserContextParams) *target.CreateBrowserContextParams {
-			return params.WithProxyServer(proxy)
-		})}
+		options = append(options, chromedp.Flag("proxy-server", proxy))
+	} else {
+		options = append(options, chromedp.Flag("no-proxy-server", true))
 	}
-	browserCtx, browserCancel := chromedp.NewContext(allocCtx, contextOptions...)
-	cleanup = func() {
+	allocCtx, allocCancel := chromedp.NewExecAllocator(parent, options...)
+	browserCtx, browserCancel := chromedp.NewContext(allocCtx)
+	if err := chromedp.Run(browserCtx); err != nil {
 		browserCancel()
 		allocCancel()
-		if userDataDir != "" {
-			_ = os.RemoveAll(userDataDir)
-		}
+		_ = os.RemoveAll(userDataDir)
+		return nil, nil, fmt.Errorf("启动浏览器失败: %w", err)
+	}
+	_ = chromedp.Run(browserCtx, emulation.SetFocusEmulationEnabled(true))
+	cleanup := func() {
+		browserCancel()
+		allocCancel()
+		_ = os.RemoveAll(userDataDir)
 	}
 	return browserCtx, cleanup, nil
 }
@@ -823,6 +909,9 @@ func (s *RegistrationService) registerWithBrowser(ctx context.Context, email, pa
 	_ = chromedp.Run(browserCtx, chromedp.ActionFunc(func(ctx context.Context) error {
 		return page.BringToFront().Do(ctx)
 	}))
+	if !browserHeadlessEnabled() {
+		_ = chromedp.Run(browserCtx, chromedp.Evaluate(`window.focus()`, nil))
+	}
 	if err := fillInput(browserCtx, "#sign-up-email", email); err != nil {
 		return "", fmt.Errorf("填写邮箱失败: %w", err)
 	}
@@ -835,13 +924,6 @@ func (s *RegistrationService) registerWithBrowser(ctx context.Context, email, pa
 	box, solved, err := waitForStableCaptcha(browserCtx, 120*time.Second)
 	if err != nil {
 		return "", err
-	}
-	if !solved {
-		if ok, err := waitForCheckEmail(browserCtx, 15*time.Second); err != nil {
-			return "", err
-		} else if ok {
-			solved = true
-		}
 	}
 	if !solved {
 		for _, offset := range []float64{32, 24, 18, 40} {
