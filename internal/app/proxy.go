@@ -832,7 +832,7 @@ func calculateTokensPerSecond(record UsageRecord) float64 {
 	return math.Round(float64(record.OutputTokens)*1000/float64(durationMS)*100) / 100
 }
 
-var capyNoProgressTimeout = 180 * time.Second
+var capyNoProgressTimeout = 300 * time.Second
 var capyPollInterval = 350 * time.Millisecond
 
 func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func(), bufferContent bool, state *requestState) (capyRunResult, *capyRunError) {
