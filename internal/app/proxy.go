@@ -1410,6 +1410,9 @@ func (p *Proxy) mapCapyError(err error) *capyRunError {
 	if toolsUnsupportedErrorText(err.Error()) {
 		return &capyRunError{Status: http.StatusBadRequest, Code: "model_tools_unsupported", Message: err.Error()}
 	}
+	if modelUnavailableErrorText(err.Error()) {
+		return &capyRunError{Status: http.StatusServiceUnavailable, Code: "model_unavailable", Message: "model is unavailable on this account; retry or switch account"}
+	}
 	if capyCredentialsUnavailable(err) {
 		return &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
 	}
@@ -1465,6 +1468,18 @@ func toolsUnsupportedErrorText(value string) bool {
 		"tools are not supported", "tool calling is not supported", "function calling is not supported",
 		"does not support tools", "does not support function", "tool_choice is not supported",
 		"model_tools_unsupported", "tools_unsupported",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func modelUnavailableErrorText(value string) bool {
+	lower := strings.ToLower(value)
+	for _, marker := range []string{
+		"model unavailable", "no active account with an online device is available for this model",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -1599,7 +1614,7 @@ func isRetryableRunError(runErr *capyRunError) bool {
 	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline",
 		"upstream_timeout", "upstream_idle_timeout", "upstream_stream_error", "upstream_error", "empty_upstream_response",
 		"tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid",
-		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool", "invalid_tool_continuation":
+		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool", "invalid_tool_continuation", "model_unavailable":
 		return true
 	default:
 		return false

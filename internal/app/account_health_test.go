@@ -532,3 +532,19 @@ func TestEventsTimeoutRetriesAndCancels(t *testing.T) {
 		t.Fatal("events timeout did not cancel upstream jam")
 	}
 }
+
+func TestModelUnavailableRotatesAccount(t *testing.T) {
+	proxy := &Proxy{}
+	for _, err := range []error{
+		&capyAPIError{Status: http.StatusBadRequest, Code: "invalid_request_error", Message: "Model unavailable: deepseek/deepseek-v4.1-flash-1214-ads"},
+		&capyAPIError{Status: http.StatusTooManyRequests, Code: "insufficient_quota", Message: "no active account with an online device is available for this model"},
+	} {
+		runErr := proxy.mapCapyError(err)
+		if runErr.Code != "model_unavailable" || runErr.Status != http.StatusServiceUnavailable {
+			t.Fatalf("mapCapyError(%v) = %+v, want model_unavailable 503", err, runErr)
+		}
+		if !isRetryableRunError(runErr) {
+			t.Fatalf("model_unavailable must be retryable: %+v", runErr)
+		}
+	}
+}
