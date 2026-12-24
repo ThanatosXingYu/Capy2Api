@@ -949,6 +949,11 @@ func nativeToolCallToClientCalls(block capyBlock, spec *toolCallingSpec) ([]chat
 		call.Function.Arguments = arguments
 		return []chatToolCall{call}, true
 	}
+	if strings.EqualFold(toolName, "wait") {
+		if call, ok := nativeWaitToClientCall(block, spec); ok {
+			return []chatToolCall{call}, true
+		}
+	}
 	if strings.EqualFold(toolName, "execute") {
 		var args struct {
 			Code string `json:"code"`
@@ -989,6 +994,181 @@ func nativeToolCallToClientCalls(block capyBlock, spec *toolCallingSpec) ([]chat
 	call.Function.Name = clientTool
 	call.Function.Arguments = string(encoded)
 	return []chatToolCall{call}, true
+}
+
+func nativeWaitToClientCall(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {
+	if spec == nil {
+		return chatToolCall{}, false
+	}
+	var raw map[string]any
+	if len(bytes.TrimSpace(block.Args)) > 0 {
+		_ = json.Unmarshal(block.Args, &raw)
+	}
+	ids := waitArgIDs(raw)
+	timeout := waitArgInt(raw, "timeout_seconds", "seconds", "timeout")
+	description, _ := raw["description"].(string)
+	if clientTool := findClientTool(spec, "wait_for_lease"); clientTool != "" {
+		if args, ok := buildWaitForLeaseArgs(spec, clientTool, ids, timeout, description); ok {
+			return newClientToolCall(clientTool, args), true
+		}
+	}
+	if clientTool := findClientTool(spec, "sleep"); clientTool != "" {
+		if args, ok := buildSleepArgs(spec, clientTool, timeout); ok {
+			return newClientToolCall(clientTool, args), true
+		}
+	}
+	return chatToolCall{}, false
+}
+
+func waitArgIDs(raw map[string]any) []string {
+	ids := make([]string, 0, 2)
+	add := func(value any) {
+		switch typed := value.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(typed); trimmed != "" {
+				ids = append(ids, trimmed)
+			}
+		case []any:
+			for _, item := range typed {
+				if text, ok := item.(string); ok {
+					if trimmed := strings.TrimSpace(text); trimmed != "" {
+						ids = append(ids, trimmed)
+					}
+				}
+			}
+		}
+	}
+	for _, key := range []string{"ids", "lease_ids", "lease_id", "id"} {
+		if value, ok := raw[key]; ok {
+			add(value)
+		}
+	}
+	return ids
+}
+
+func waitArgInt(raw map[string]any, keys ...string) int {
+	for _, key := range keys {
+		value, ok := raw[key]
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case float64:
+			return int(typed)
+		case int:
+			return typed
+		case string:
+			if parsed, err := strconv.Atoi(strings.TrimSpace(typed)); err == nil {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func buildWaitForLeaseArgs(spec *toolCallingSpec, clientTool string, ids []string, timeout int, description string) (map[string]any, bool) {
+	properties, required, ok := toolSchemaProperties(spec, clientTool)
+	if !ok {
+		return nil, false
+	}
+	args := map[string]any{}
+	switch {
+	case hasSchemaProperty(properties, "lease_id") && len(ids) > 0:
+		args["lease_id"] = ids[0]
+	case hasSchemaProperty(properties, "lease_ids") && len(ids) > 0:
+		args["lease_ids"] = ids
+	case hasSchemaProperty(properties, "ids") && len(ids) > 0:
+		args["ids"] = ids
+	case hasSchemaProperty(properties, "id") && len(ids) > 0:
+		args["id"] = ids[0]
+	default:
+		return nil, false
+	}
+	if timeout > 0 {
+		switch {
+		case hasSchemaProperty(properties, "timeout_seconds"):
+			args["timeout_seconds"] = timeout
+		case hasSchemaProperty(properties, "timeout"):
+			args["timeout"] = timeout
+		case hasSchemaProperty(properties, "seconds"):
+			args["seconds"] = timeout
+		}
+	}
+	if description != "" && hasSchemaProperty(properties, "description") {
+		args["description"] = description
+	}
+	for _, field := range required {
+		if _, exists := args[field]; !exists {
+			return nil, false
+		}
+	}
+	return args, true
+}
+
+func buildSleepArgs(spec *toolCallingSpec, clientTool string, timeout int) (map[string]any, bool) {
+	properties, required, ok := toolSchemaProperties(spec, clientTool)
+	if !ok {
+		return nil, false
+	}
+	seconds := timeout
+	if seconds <= 0 {
+		seconds = 5
+	}
+	args := map[string]any{}
+	switch {
+	case hasSchemaProperty(properties, "seconds"):
+		args["seconds"] = seconds
+	case hasSchemaProperty(properties, "duration_seconds"):
+		args["duration_seconds"] = seconds
+	case hasSchemaProperty(properties, "milliseconds"):
+		args["milliseconds"] = seconds * 1000
+	default:
+		return nil, false
+	}
+	for _, field := range required {
+		if _, exists := args[field]; !exists {
+			return nil, false
+		}
+	}
+	return args, true
+}
+
+func toolSchemaProperties(spec *toolCallingSpec, clientTool string) (map[string]json.RawMessage, []string, bool) {
+	if spec == nil {
+		return nil, nil, false
+	}
+	for _, tool := range spec.Tools {
+		if !strings.EqualFold(tool.Name, clientTool) {
+			continue
+		}
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if len(bytes.TrimSpace(tool.Parameters)) > 0 {
+			if err := json.Unmarshal(tool.Parameters, &schema); err != nil {
+				return nil, nil, false
+			}
+		}
+		if schema.Properties == nil {
+			schema.Properties = map[string]json.RawMessage{}
+		}
+		return schema.Properties, schema.Required, true
+	}
+	return nil, nil, false
+}
+
+func hasSchemaProperty(properties map[string]json.RawMessage, name string) bool {
+	_, ok := properties[name]
+	return ok
+}
+
+func newClientToolCall(name string, args map[string]any) chatToolCall {
+	encoded, _ := json.Marshal(args)
+	call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
+	call.Function.Name = name
+	call.Function.Arguments = string(encoded)
+	return call
 }
 
 func nativeTransferFilesToBash(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {

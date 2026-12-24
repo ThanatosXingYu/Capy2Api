@@ -2037,6 +2037,14 @@ func collectToolResultContents(rawMessages json.RawMessage) []string {
 	return results
 }
 
+func toolResultContinuationNote(content string) string {
+	lower := strings.ToLower(content)
+	if strings.Contains(lower, "(command produced no output)") || strings.Contains(lower, "no output") || strings.Contains(lower, "exit code 0") {
+		return "Note: this tool call already executed successfully; no output means the command succeeded. Do not call the same function with the same arguments again. Continue with the next step or provide a final summary based on the actual evidence."
+	}
+	return ""
+}
+
 func isToolResultEcho(content string, results []string) bool {
 	trimmed := strings.TrimSpace(content)
 	if trimmed == "" {
@@ -2221,6 +2229,12 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 			builder.WriteString(": ")
 			builder.WriteString(text)
 			builder.WriteString("\n\n")
+		}
+		if role == "tool" {
+			if note := toolResultContinuationNote(text); note != "" {
+				builder.WriteString(note)
+				builder.WriteString("\n\n")
+			}
 		}
 		if role == "assistant" && len(message.ToolCalls) > 0 {
 			for _, call := range message.ToolCalls {

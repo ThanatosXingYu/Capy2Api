@@ -577,12 +577,10 @@ func TestModelUnavailableRotatesAccount(t *testing.T) {
 	}
 }
 
-func TestBuiltinWaitRetriesWithClientToolHint(t *testing.T) {
+func TestBuiltinWaitConvertsToClientTool(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")
-	env.importAccountWithCookie("test-cookie-2")
 	env.setEventMode("native_wait")
-	env.setAssistantText("The lease is still pending; I will continue with the next step.")
 	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
 	recorder := env.proxyRequest("/v1/responses", body)
 	if recorder.Code != http.StatusOK {
@@ -591,22 +589,18 @@ func TestBuiltinWaitRetriesWithClientToolHint(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), "Capy built-in tool wait is not available through this API") || strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
 		t.Fatalf("built-in wait must not be reported as completed:\n%s", recorder.Body.String())
 	}
-	if !strings.Contains(recorder.Body.String(), "The lease is still pending") {
-		t.Fatalf("expected retry summary from second account:\n%s", recorder.Body.String())
+	if !strings.Contains(recorder.Body.String(), `"name":"wait_for_lease"`) || !strings.Contains(recorder.Body.String(), `lease_id`) || !strings.Contains(recorder.Body.String(), `op:lease`) || !strings.Contains(recorder.Body.String(), `timeout_seconds`) {
+		t.Fatalf("expected built-in wait to convert to wait_for_lease:\n%s", recorder.Body.String())
 	}
 	env.mu.Lock()
 	payloads := append([]map[string]any(nil), env.jamPayloads...)
 	env.mu.Unlock()
-	if len(payloads) < 2 {
-		t.Fatalf("expected at least two jam attempts, got %d", len(payloads))
+	if len(payloads) != 1 {
+		t.Fatalf("expected conversion on first attempt, got %d jam attempts", len(payloads))
 	}
 	firstMessage, _ := payloads[0]["message"].(string)
 	if !strings.Contains(firstMessage, "wait_for_lease") || !strings.Contains(firstMessage, "sleep") {
 		t.Fatalf("initial prompt did not expose client wait tools:\n%s", firstMessage)
-	}
-	secondMessage, _ := payloads[1]["message"].(string)
-	if !strings.Contains(secondMessage, "Capy built-in tool wait") || !strings.Contains(secondMessage, "wait_for_lease") || !strings.Contains(secondMessage, "sleep") {
-		t.Fatalf("retry prompt did not tell the model to use client wait tools:\n%s", secondMessage)
 	}
 }
 
@@ -614,7 +608,7 @@ func TestBuiltinWaitDoesNotFakeCompletion(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")
 	env.setEventMode("native_wait")
-	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
 	recorder := env.proxyRequest("/v1/responses", body)
 	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
@@ -629,8 +623,8 @@ func TestBuiltinWaitDoesNotFakeCompletion(t *testing.T) {
 		t.Fatalf("expected same-account retry with client tool hint, got %d jam attempts", len(payloads))
 	}
 	secondMessage, _ := payloads[1]["message"].(string)
-	if !strings.Contains(secondMessage, "Capy built-in tool wait") || !strings.Contains(secondMessage, "wait_for_lease") {
-		t.Fatalf("retry prompt did not tell the model to use client wait tools:\n%s", secondMessage)
+	if !strings.Contains(secondMessage, "Capy built-in tool wait") || !strings.Contains(secondMessage, "Do not call it again") {
+		t.Fatalf("retry prompt did not reject the built-in wait tool:\n%s", secondMessage)
 	}
 }
 
@@ -639,7 +633,6 @@ func TestBuiltinWaitMultiAccount50Runs(t *testing.T) {
 	env.importAccountWithCookie("test-cookie")
 	env.importAccountWithCookie("test-cookie-2")
 	env.setEventMode("native_wait")
-	env.setAssistantText("The lease is still pending; I will continue with the next step.")
 	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Wait for the lease"},{"type":"function_call","call_id":"call_1","name":"wait_for_lease","arguments":"{\"lease_id\":\"op:lease\",\"timeout_seconds\":5}"},{"type":"function_call_output","call_id":"call_1","output":"{\"state\":\"pending\"}"},{"role":"user","content":"Continue."}],"tools":%s,"tool_choice":"auto","store":false}`, testAdsModel, testWaitTools)
 	for i := 0; i < 50; i++ {
 		recorder := env.proxyRequest("/v1/responses", body)
@@ -649,8 +642,8 @@ func TestBuiltinWaitMultiAccount50Runs(t *testing.T) {
 		if strings.Contains(recorder.Body.String(), "Capy built-in tool wait is not available through this API") || strings.Contains(recorder.Body.String(), "model_called_builtin_tool") {
 			t.Fatalf("run %d: built-in wait must not be reported as completed:\n%s", i, recorder.Body.String())
 		}
-		if !strings.Contains(recorder.Body.String(), "The lease is still pending") {
-			t.Fatalf("run %d: expected retry summary from second account:\n%s", i, recorder.Body.String())
+		if !strings.Contains(recorder.Body.String(), `"name":"wait_for_lease"`) || !strings.Contains(recorder.Body.String(), `lease_id`) || !strings.Contains(recorder.Body.String(), `op:lease`) {
+			t.Fatalf("run %d: expected converted wait_for_lease call:\n%s", i, recorder.Body.String())
 		}
 	}
 }
