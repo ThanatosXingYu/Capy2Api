@@ -213,27 +213,29 @@ type Account struct {
 }
 
 type AccountView struct {
-	ID            string       `json:"id"`
-	Name          string       `json:"name"`
-	Note          string       `json:"note"`
-	Status        string       `json:"status"`
-	Enabled       bool         `json:"enabled"`
-	User          UserInfo     `json:"user"`
-	OrgID         string       `json:"org_id,omitempty"`
-	Models        []CapyModel  `json:"models"`
-	Devices       []CapyDevice `json:"devices"`
-	Billing       *CapyBilling `json:"billing,omitempty"`
-	Usage         *CapyUsage   `json:"usage,omitempty"`
-	RequestCount  int64        `json:"request_count"`
-	InputTokens   int64        `json:"input_tokens"`
-	OutputTokens  int64        `json:"output_tokens"`
-	CreatedAt     time.Time    `json:"created_at"`
-	UpdatedAt     time.Time    `json:"updated_at"`
-	LastSyncAt    *time.Time   `json:"last_sync_at,omitempty"`
-	LastUsedAt    *time.Time   `json:"last_used_at,omitempty"`
-	LastError     string       `json:"last_error,omitempty"`
-	ToolCapable   *bool        `json:"tool_capable,omitempty"`
-	CooldownUntil *time.Time   `json:"cooldown_until,omitempty"`
+	ID               string       `json:"id"`
+	Name             string       `json:"name"`
+	Note             string       `json:"note"`
+	Status           string       `json:"status"`
+	Enabled          bool         `json:"enabled"`
+	User             UserInfo     `json:"user"`
+	OrgID            string       `json:"org_id,omitempty"`
+	Models           []CapyModel  `json:"models"`
+	Devices          []CapyDevice `json:"devices"`
+	Billing          *CapyBilling `json:"billing,omitempty"`
+	Usage            *CapyUsage   `json:"usage,omitempty"`
+	RequestCount     int64        `json:"request_count"`
+	InputTokens      int64        `json:"input_tokens"`
+	OutputTokens     int64        `json:"output_tokens"`
+	CreatedAt        time.Time    `json:"created_at"`
+	UpdatedAt        time.Time    `json:"updated_at"`
+	LastSyncAt       *time.Time   `json:"last_sync_at,omitempty"`
+	LastUsedAt       *time.Time   `json:"last_used_at,omitempty"`
+	LastError        string       `json:"last_error,omitempty"`
+	ToolCapable      *bool        `json:"tool_capable,omitempty"`
+	CooldownUntil    *time.Time   `json:"cooldown_until,omitempty"`
+	ActiveRequests   int          `json:"active_requests"`
+	ConcurrencyLimit int          `json:"concurrency_limit"`
 }
 
 func (a Account) View() AccountView {
@@ -495,6 +497,25 @@ func (s *Store) decrypt(ciphertext string) (string, error) {
 	return string(plain), nil
 }
 
+func accountDefaultName(user UserInfo) string {
+	email := strings.TrimSpace(user.Email)
+	if at := strings.Index(email, "@"); at > 0 {
+		return email[:at]
+	}
+	if email != "" {
+		return email
+	}
+	if name := strings.TrimSpace(user.Name); name != "" {
+		return name
+	}
+	return strings.TrimSpace(user.Username)
+}
+
+func isGenericAccountName(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	return normalized == "" || normalized == "capy user" || normalized == "capyuser"
+}
+
 func (s *Store) UpsertAccount(account Account, clientCookie, sessionID string) (AccountView, error) {
 	encryptedCookie, err := s.encrypt(clientCookie)
 	if err != nil {
@@ -526,22 +547,20 @@ func (s *Store) UpsertAccount(account Account, clientCookie, sessionID string) (
 		account.OutputTokens = existing.OutputTokens
 		account.LastUsedAt = existing.LastUsedAt
 		account.Note = existing.Note
-		if strings.TrimSpace(account.Name) == "" {
-			account.Name = existing.Name
+		if isGenericAccountName(account.Name) {
+			if !isGenericAccountName(existing.Name) {
+				account.Name = existing.Name
+			} else {
+				account.Name = accountDefaultName(account.User)
+			}
 		}
 		s.state.Accounts[index] = account
 	} else {
 		if account.ID == "" {
 			account.ID = randomID("acc")
 		}
-		if strings.TrimSpace(account.Name) == "" {
-			account.Name = account.User.Name
-			if account.Name == "" {
-				account.Name = account.User.Email
-			}
-			if account.Name == "" {
-				account.Name = account.User.Username
-			}
+		if isGenericAccountName(account.Name) {
+			account.Name = accountDefaultName(account.User)
 		}
 		account.CreatedAt = now
 		s.state.Accounts = append(s.state.Accounts, account)
@@ -570,14 +589,8 @@ func (s *Store) ImportAccountCredentials(account Account, clientCookie, sessionI
 	if account.Credentials.CreatedAt.IsZero() {
 		account.Credentials.CreatedAt = now
 	}
-	if strings.TrimSpace(account.Name) == "" {
-		account.Name = account.User.Name
-		if account.Name == "" {
-			account.Name = account.User.Email
-		}
-		if account.Name == "" {
-			account.Name = account.User.Username
-		}
+	if isGenericAccountName(account.Name) {
+		account.Name = accountDefaultName(account.User)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -593,6 +606,9 @@ func (s *Store) ImportAccountCredentials(account Account, clientCookie, sessionI
 		existing.Credentials.CreatedAt = account.Credentials.CreatedAt
 		existing.User = account.User
 		existing.Name = strings.TrimSpace(account.Name)
+		if isGenericAccountName(existing.Name) {
+			existing.Name = accountDefaultName(account.User)
+		}
 		existing.Note = strings.TrimSpace(account.Note)
 		existing.Enabled = account.Enabled
 		existing.Status = "syncing"

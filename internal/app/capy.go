@@ -763,6 +763,9 @@ func (c *CapyClient) Sync(ctx context.Context, accountID string) (AccountView, e
 		if name != "" {
 			stored.User.Name = name
 		}
+		if isGenericAccountName(stored.Name) {
+			stored.Name = accountDefaultName(stored.User)
+		}
 		if strings.TrimSpace(profile.ImageURL) != "" {
 			stored.User.AvatarURL = profile.ImageURL
 		}

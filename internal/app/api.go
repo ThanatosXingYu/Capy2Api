@@ -57,7 +57,13 @@ func NewAPI(store *Store, capy *CapyClient, models *ModelRouter, proxy *Proxy, c
 }
 
 func (a *API) HandleAccounts(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"data": a.store.Accounts()})
+	accounts := a.store.Accounts()
+	for index := range accounts {
+		if a.proxy != nil {
+			accounts[index].ActiveRequests, accounts[index].ConcurrencyLimit = a.proxy.AccountConcurrency(accounts[index].ID)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": accounts})
 }
 
 const (
@@ -802,16 +808,22 @@ type dashboardResponse struct {
 const dashboardRPMWindow = 10 * time.Minute
 
 type dashboardSummary struct {
-	Requests       int64   `json:"requests"`
-	RPM            float64 `json:"rpm"`
-	InputTokens    int64   `json:"input_tokens"`
-	OutputTokens   int64   `json:"output_tokens"`
-	TotalTokens    int64   `json:"total_tokens"`
-	SuccessRate    float64 `json:"success_rate"`
-	AverageLatency int64   `json:"average_latency_ms"`
-	ActiveAccounts int     `json:"active_accounts"`
-	TotalAccounts  int     `json:"total_accounts"`
-	ActiveKeys     int     `json:"active_keys"`
+	Requests        int64   `json:"requests"`
+	RPM             float64 `json:"rpm"`
+	InputTokens     int64   `json:"input_tokens"`
+	OutputTokens    int64   `json:"output_tokens"`
+	CachedTokens    int64   `json:"cached_tokens"`
+	ReasoningTokens int64   `json:"reasoning_tokens"`
+	TotalTokens     int64   `json:"total_tokens"`
+	CostUSD         float64 `json:"cost_usd"`
+	PeakCostUSD     float64 `json:"peak_cost_usd"`
+	OffPeakCostUSD  float64 `json:"off_peak_cost_usd"`
+	CostCNY         float64 `json:"cost_cny"`
+	SuccessRate     float64 `json:"success_rate"`
+	AverageLatency  int64   `json:"average_latency_ms"`
+	ActiveAccounts  int     `json:"active_accounts"`
+	TotalAccounts   int     `json:"total_accounts"`
+	ActiveKeys      int     `json:"active_keys"`
 }
 
 type dashboardTrend struct {
@@ -848,6 +860,7 @@ type auditListItem struct {
 	TokensPerSecond     float64   `json:"tokens_per_second,omitempty"`
 	CachedTokens        int64     `json:"cached_tokens,omitempty"`
 	ReasoningTokens     int64     `json:"reasoning_tokens,omitempty"`
+	CostUSD             float64   `json:"cost_usd,omitempty"`
 	Outcome             string    `json:"outcome,omitempty"`
 	Streaming           bool      `json:"streaming"`
 	HasRequestBody      bool      `json:"has_request_body"`
@@ -890,7 +903,7 @@ func auditItem(record UsageRecord, accountName, keyName string) auditListItem {
 		Status: record.Status, LatencyMS: record.LatencyMS,
 		FirstTokenLatencyMS: record.FirstTokenLatencyMS, CompletionLatencyMS: record.CompletionLatencyMS, InputTokens: record.InputTokens,
 		OutputTokens: record.OutputTokens, TokensPerSecond: tokensPerSecond, CachedTokens: record.CachedTokens,
-		ReasoningTokens: record.ReasoningTokens, Outcome: record.Outcome, Streaming: record.Streaming,
+		ReasoningTokens: record.ReasoningTokens, CostUSD: estimateDeepSeekRequestCost(record), Outcome: record.Outcome, Streaming: record.Streaming,
 		HasRequestBody: record.RequestBody != "", HasResponseBody: record.ResponseBody != "",
 		RetryCount: record.RetryCount,
 	}
@@ -1046,11 +1059,22 @@ func (a *API) HandleDashboard(w http.ResponseWriter, r *http.Request) {
 	response := dashboardResponse{Range: rangeName, Trend: trend}
 	models := map[string]*modelDistribution{}
 	accounts := map[string]string{}
+	modelPricing := map[string]tokenPrice{}
 	for _, account := range a.store.Accounts() {
 		accounts[account.ID] = account.Name
 		response.Summary.TotalAccounts++
 		if account.Enabled && account.Status == "active" {
 			response.Summary.ActiveAccounts++
+		}
+		for _, model := range account.Models {
+			if model.Pricing == nil {
+				continue
+			}
+			modelPricing[model.ID] = tokenPrice{
+				InputCacheMiss: model.Pricing.Input,
+				InputCacheHit:  model.Pricing.CacheRead,
+				Output:         model.Pricing.Output,
+			}
 		}
 	}
 	keys := map[string]string{}
@@ -1078,6 +1102,16 @@ func (a *API) HandleDashboard(w http.ResponseWriter, r *http.Request) {
 		response.Summary.Requests++
 		response.Summary.InputTokens += record.InputTokens
 		response.Summary.OutputTokens += record.OutputTokens
+		response.Summary.CachedTokens += record.CachedTokens
+		response.Summary.ReasoningTokens += record.ReasoningTokens
+		if cost, peak, priced := estimateRequestCost(record, modelPricing); priced {
+			response.Summary.CostUSD += cost
+			if peak {
+				response.Summary.PeakCostUSD += cost
+			} else {
+				response.Summary.OffPeakCostUSD += cost
+			}
+		}
 		latencyTotal += record.LatencyMS
 		if record.Status >= 200 && record.Status < 400 {
 			successes++
@@ -1102,7 +1136,8 @@ func (a *API) HandleDashboard(w http.ResponseWriter, r *http.Request) {
 		entry.OutputTokens += record.OutputTokens
 	}
 	response.Summary.RPM = float64(recentRequests) / dashboardRPMWindow.Minutes()
-	response.Summary.TotalTokens = response.Summary.InputTokens + response.Summary.OutputTokens
+	response.Summary.TotalTokens = response.Summary.InputTokens + response.Summary.OutputTokens + response.Summary.CachedTokens + response.Summary.ReasoningTokens
+	response.Summary.CostCNY = response.Summary.CostUSD * usdToCNYRate
 	if response.Summary.Requests > 0 {
 		response.Summary.SuccessRate = float64(successes) / float64(response.Summary.Requests) * 100
 		response.Summary.AverageLatency = latencyTotal / response.Summary.Requests

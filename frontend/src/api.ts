@@ -117,6 +117,8 @@ export interface Account {
   last_sync_at?: string;
   last_used_at?: string;
   last_error?: string;
+  active_requests?: number;
+  concurrency_limit?: number;
 }
 
 export interface APIKeyRecord {
@@ -173,7 +175,13 @@ export interface DashboardSummary {
   rpm: number;
   input_tokens: number;
   output_tokens: number;
+  cached_tokens: number;
+  reasoning_tokens: number;
   total_tokens: number;
+  cost_usd: number;
+  peak_cost_usd: number;
+  off_peak_cost_usd: number;
+  cost_cny: number;
   success_rate: number;
   average_latency_ms: number;
   active_accounts: number;
@@ -207,6 +215,9 @@ export interface DashboardResponse {
     completion_latency_ms?: number;
     input_tokens: number;
     output_tokens: number;
+    cached_tokens?: number;
+    reasoning_tokens?: number;
+    cost_usd?: number;
     streaming: boolean;
   }> | null;
 }

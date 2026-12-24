@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Activity, AlertCircle, ArrowDownToLine, ArrowUpFromLine, Clock3, Gauge, KeyRound, RefreshCw, Timer, Users } from 'lucide-react';
+import { Activity, AlertCircle, ArrowDownToLine, ArrowUpFromLine, Clock3, Coins, Gauge, KeyRound, Layers, RefreshCw, Timer, Users } from 'lucide-react';
 import { Button, ButtonGroup, Chip, Skeleton, Table, TableBody, TableCell, TableColumn, TableHeader, TableRow } from '@heroui/react';
 import { PageShell } from '../components/PageShell';
 import { useToast } from '../components/Toast';
@@ -7,9 +7,17 @@ import { apiFetch, type DashboardResponse, errorMessage, formatDateTime, formatT
 
 const emptyDashboard: DashboardResponse = {
   range: '24h',
-  summary: { requests: 0, rpm: 0, input_tokens: 0, output_tokens: 0, total_tokens: 0, success_rate: 0, average_latency_ms: 0, active_accounts: 0, total_accounts: 0, active_keys: 0 },
+  summary: { requests: 0, rpm: 0, input_tokens: 0, output_tokens: 0, cached_tokens: 0, reasoning_tokens: 0, total_tokens: 0, cost_usd: 0, peak_cost_usd: 0, off_peak_cost_usd: 0, cost_cny: 0, success_rate: 0, average_latency_ms: 0, active_accounts: 0, total_accounts: 0, active_keys: 0 },
   trend: [], model_distribution: [], recent_requests: [],
 };
+
+function formatUSD(value: number) {
+  return `$${(value || 0).toFixed(4)}`;
+}
+
+function formatCNY(value: number) {
+  return `¥${(value || 0).toFixed(4)}`;
+}
 
 function trendLabel(start: string, range: string) {
   const date = new Date(start);
@@ -60,11 +68,13 @@ export default function DashboardPage() {
   const maxRequests = useMemo(() => Math.max(...data.trend.map((point) => point.requests), 1), [data.trend]);
   const totalModelRequests = useMemo(() => (data.model_distribution || []).reduce((sum, item) => sum + item.requests, 0), [data.model_distribution]);
   const stats = [
-    { label: '请求数', value: formatTokens(data.summary.requests), icon: Activity, tone: 'bg-blue-50 text-blue-600' },
-    { label: 'RPM · 10 分钟均值', value: data.summary.rpm.toFixed(1), icon: Timer, tone: 'bg-cyan-50 text-cyan-600' },
-    { label: '输入 Tokens', value: formatTokens(data.summary.input_tokens), icon: ArrowDownToLine, tone: 'bg-emerald-50 text-emerald-600' },
-    { label: '输出 Tokens', value: formatTokens(data.summary.output_tokens), icon: ArrowUpFromLine, tone: 'bg-violet-50 text-violet-600' },
-    { label: '成功率', value: `${data.summary.success_rate.toFixed(2)}%`, icon: Gauge, tone: 'bg-amber-50 text-amber-600' },
+    { label: '请求数', value: formatTokens(data.summary.requests), hint: '', icon: Activity, tone: 'bg-blue-50 text-blue-600' },
+    { label: 'RPM · 10 分钟均值', value: data.summary.rpm.toFixed(1), hint: '', icon: Timer, tone: 'bg-cyan-50 text-cyan-600' },
+    { label: '输入 Tokens', value: formatTokens(data.summary.input_tokens), hint: '', icon: ArrowDownToLine, tone: 'bg-emerald-50 text-emerald-600' },
+    { label: '输出 Tokens', value: formatTokens(data.summary.output_tokens), hint: '', icon: ArrowUpFromLine, tone: 'bg-violet-50 text-violet-600' },
+    { label: '总 Tokens', value: formatTokens(data.summary.total_tokens), hint: `缓存 ${formatTokens(data.summary.cached_tokens)} · 推理 ${formatTokens(data.summary.reasoning_tokens)}`, icon: Layers, tone: 'bg-sky-50 text-sky-600' },
+    { label: '消耗金额', value: formatUSD(data.summary.cost_usd), hint: `≈ ${formatCNY(data.summary.cost_cny)} · 高峰 ${formatUSD(data.summary.peak_cost_usd)} / 低谷 ${formatUSD(data.summary.off_peak_cost_usd)}`, icon: Coins, tone: 'bg-orange-50 text-orange-600' },
+    { label: '成功率', value: `${data.summary.success_rate.toFixed(2)}%`, hint: '', icon: Gauge, tone: 'bg-amber-50 text-amber-600' },
   ];
 
   return (
@@ -80,16 +90,17 @@ export default function DashboardPage() {
 
       {error ? <div className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700" role="alert"><AlertCircle className="mt-0.5 shrink-0" size={16} />{error}</div> : null}
 
-      <section aria-label="关键指标" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
+      <section aria-label="关键指标" className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {stats.map((stat) => {
           const Icon = stat.icon;
           return (
             <div key={stat.label} className="rounded-lg border border-zinc-200 bg-white p-5">
-              {loading ? <><Skeleton className="h-4 w-24 rounded" /><Skeleton className="mt-3 h-8 w-32 rounded" /></> : <div className="flex items-start justify-between"><div><p className="text-sm text-zinc-500">{stat.label}</p><p className="mt-2 text-2xl font-semibold text-zinc-950">{stat.value}</p></div><div className={`flex h-9 w-9 items-center justify-center rounded-lg ${stat.tone}`}><Icon size={18} /></div></div>}
+              {loading ? <><Skeleton className="h-4 w-24 rounded" /><Skeleton className="mt-3 h-8 w-32 rounded" /></> : <div className="flex items-start justify-between gap-3"><div className="min-w-0"><p className="text-sm text-zinc-500">{stat.label}</p><p className="mt-2 text-2xl font-semibold text-zinc-950">{stat.value}</p>{stat.hint ? <p className="mt-1 text-[11px] leading-4 text-zinc-400">{stat.hint}</p> : null}</div><div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg ${stat.tone}`}><Icon size={18} /></div></div>}
             </div>
           );
         })}
       </section>
+      <p className="text-[11px] leading-5 text-zinc-400">费用按 DeepSeek 官方 API 价估算（V4.1 Flash / V4 Pro）：高峰为 UTC 周一至周五 01:00–04:00、06:00–10:00（中国法定节假日除外），其余时段为低谷；高峰价为低谷价 2 倍。美元按 1 USD ≈ 7.2 CNY 折算。</p>
 
       <section className="grid gap-4 xl:grid-cols-[minmax(0,1.55fr)_minmax(320px,0.75fr)]">
         <div className="overflow-hidden rounded-lg border border-zinc-200 bg-white p-5 sm:p-6">
@@ -131,9 +142,9 @@ export default function DashboardPage() {
         <div className="border-b border-zinc-100 px-5 py-4 sm:px-6"><h2 className="text-base font-semibold text-zinc-900">最近请求</h2><p className="mt-1 text-xs text-zinc-500">最新 20 条网关调用</p></div>
         <div className="overflow-x-auto">
           <Table aria-label="最近请求" removeWrapper classNames={{ th: 'bg-zinc-50 text-xs text-zinc-500', td: 'py-3.5 text-sm' }}>
-            <TableHeader><TableColumn>请求 ID</TableColumn><TableColumn>模型</TableColumn><TableColumn>密钥</TableColumn><TableColumn>账号</TableColumn><TableColumn>延迟</TableColumn><TableColumn>Tokens</TableColumn><TableColumn>状态</TableColumn><TableColumn>时间</TableColumn></TableHeader>
+            <TableHeader><TableColumn>请求 ID</TableColumn><TableColumn>模型</TableColumn><TableColumn>密钥</TableColumn><TableColumn>账号</TableColumn><TableColumn>延迟</TableColumn><TableColumn>Tokens</TableColumn><TableColumn>费用</TableColumn><TableColumn>状态</TableColumn><TableColumn>时间</TableColumn></TableHeader>
             <TableBody items={data.recent_requests || []} emptyContent={loading ? '正在加载' : '暂无请求记录'}>
-              {(request) => <TableRow key={request.id}><TableCell><code className="text-xs text-zinc-500">{request.id}</code></TableCell><TableCell><span className="font-medium text-zinc-800">{request.model}</span></TableCell><TableCell>{request.key_name || '—'}</TableCell><TableCell>{request.account_name || '—'}</TableCell><TableCell><span className="whitespace-nowrap text-xs tabular-nums text-zinc-600">{recentLatency(request)}</span></TableCell><TableCell>{formatTokens(request.input_tokens + request.output_tokens)}</TableCell><TableCell><Chip color={request.status >= 200 && request.status < 400 ? 'success' : 'danger'} radius="sm" size="sm" variant="flat">{request.status}</Chip></TableCell><TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(request.timestamp)}</span></TableCell></TableRow>}
+              {(request) => <TableRow key={request.id}><TableCell><code className="text-xs text-zinc-500">{request.id}</code></TableCell><TableCell><span className="font-medium text-zinc-800">{request.model}</span></TableCell><TableCell>{request.key_name || '—'}</TableCell><TableCell>{request.account_name || '—'}</TableCell><TableCell><span className="whitespace-nowrap text-xs tabular-nums text-zinc-600">{recentLatency(request)}</span></TableCell><TableCell>{formatTokens(request.input_tokens + request.output_tokens + (request.cached_tokens || 0) + (request.reasoning_tokens || 0))}</TableCell><TableCell><span className="whitespace-nowrap text-xs tabular-nums text-zinc-600">{formatUSD(request.cost_usd || 0)}</span></TableCell><TableCell><Chip color={request.status >= 200 && request.status < 400 ? 'success' : 'danger'} radius="sm" size="sm" variant="flat">{request.status}</Chip></TableCell><TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(request.timestamp)}</span></TableCell></TableRow>}
             </TableBody>
           </Table>
         </div>

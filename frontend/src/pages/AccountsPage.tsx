@@ -36,6 +36,16 @@ function accountStatusKey(account: Account): keyof typeof statusMeta {
   return account.status;
 }
 
+function accountDisplayName(account: Account) {
+  const name = (account.name || '').trim();
+  const email = (account.user.email || '').trim();
+  const localPart = email.includes('@') ? email.slice(0, email.indexOf('@')) : email;
+  if (!name || /^capy user$/i.test(name)) {
+    return localPart || name || account.id;
+  }
+  return name;
+}
+
 type RefreshProgress = { label: string; detail?: string; current: number; total: number };
 
 type AccountSyncProgress = {
@@ -288,6 +298,7 @@ export default function AccountsPage() {
       .filter((account) => {
         const matchesQuery = !normalized
           || account.name.toLowerCase().includes(normalized)
+          || accountDisplayName(account).toLowerCase().includes(normalized)
           || (account.user.email || '').toLowerCase().includes(normalized)
           || (account.user.username || '').toLowerCase().includes(normalized)
           || account.id.includes(normalized)
@@ -457,7 +468,7 @@ export default function AccountsPage() {
 
   const openEdit = (account: Account) => {
     setEditing(account);
-    setEditName(account.name);
+    setEditName(accountDisplayName(account));
     setEditNote(account.note || '');
     editModal.onOpen();
   };
@@ -846,8 +857,10 @@ export default function AccountsPage() {
                 <TableColumn>账号</TableColumn>
                 <TableColumn>组织与设备</TableColumn>
                 <TableColumn>状态</TableColumn>
+                <TableColumn>当前并发</TableColumn>
                 <TableColumn>模型</TableColumn>
                 <TableColumn>代理用量</TableColumn>
+                <TableColumn>添加时间</TableColumn>
                 <TableColumn>最近同步</TableColumn>
                 <TableColumn align="end">操作</TableColumn>
               </TableHeader>
@@ -860,9 +873,9 @@ export default function AccountsPage() {
                     <TableRow key={account.id}>
                       <TableCell>
                         <div className="flex min-w-52 items-center gap-3">
-                          {account.user.avatar_url ? <img alt="" className="h-8 w-8 rounded-full bg-zinc-100 object-cover" src={account.user.avatar_url} /> : <span className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-100 text-xs font-semibold text-zinc-600">{account.name.slice(0, 2).toUpperCase()}</span>}
+                          {account.user.avatar_url ? <img alt="" className="h-8 w-8 rounded-full bg-zinc-100 object-cover" src={account.user.avatar_url} /> : <span className="flex h-8 w-8 items-center justify-center rounded-full bg-zinc-100 text-xs font-semibold text-zinc-600">{accountDisplayName(account).slice(0, 2).toUpperCase()}</span>}
                           <div className="min-w-0">
-                            <p className="font-medium text-zinc-900">{account.name}</p>
+                            <p className="font-medium text-zinc-900">{accountDisplayName(account)}</p>
                             <p className="mt-0.5 text-xs text-zinc-400">{account.user.email || account.user.username || account.id}</p>
                             {account.note ? <p className="mt-1 max-w-64 truncate text-xs text-zinc-500" title={account.note}>{account.note}</p> : null}
                           </div>
@@ -880,6 +893,12 @@ export default function AccountsPage() {
                           {account.last_error ? <p className="mt-1 max-w-44 truncate text-[11px] text-zinc-400" title={account.last_error}>{account.last_error}</p> : null}
                         </div>
                       </TableCell>
+                      <TableCell>
+                        <div className="min-w-20">
+                          <p className="font-medium text-zinc-800">{account.active_requests ?? 0} / {account.concurrency_limit ?? 0}</p>
+                          <p className="mt-0.5 text-xs text-zinc-400">进行中 / 上限</p>
+                        </div>
+                      </TableCell>
                       <TableCell><span className="font-medium text-zinc-700">{account.models.length}</span></TableCell>
                       <TableCell>
                         <div>
@@ -887,6 +906,7 @@ export default function AccountsPage() {
                           <p className="mt-0.5 text-xs text-zinc-400">{account.request_count.toLocaleString()} 次请求</p>
                         </div>
                       </TableCell>
+                      <TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(account.created_at)}</span></TableCell>
                       <TableCell><span className="whitespace-nowrap text-zinc-500">{formatDateTime(account.last_sync_at)}</span></TableCell>
                       <TableCell>
                         <div className="flex min-w-56 justify-end gap-1">
@@ -981,7 +1001,7 @@ export default function AccountsPage() {
 
       <Modal isOpen={detailModal.isOpen} radius="sm" scrollBehavior="inside" size="4xl" onOpenChange={detailModal.onOpenChange}>
         <ModalContent>{(onClose) => <>
-          <ModalHeader>{detailAccount ? `“${detailAccount.name}”详情` : '账号详情'}</ModalHeader>
+          <ModalHeader>{detailAccount ? `“${accountDisplayName(detailAccount)}”详情` : '账号详情'}</ModalHeader>
           <ModalBody>
             {detailAccount ? (
               <div className="space-y-6">
@@ -990,6 +1010,8 @@ export default function AccountsPage() {
                   <div><dt className="text-xs text-zinc-400">Capy 用户 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.user.id || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">组织 ID</dt><dd className="mt-1 break-all font-mono text-xs text-zinc-600">{detailAccount.org_id || '—'}</dd></div>
                   <div><dt className="text-xs text-zinc-400">账号状态</dt><dd className="mt-1"><Chip color={(statusMeta[accountStatusKey(detailAccount)] || statusMeta.error).color} radius="sm" size="sm" variant="flat">{(statusMeta[accountStatusKey(detailAccount)] || statusMeta.error).label}</Chip></dd></div>
+                  <div><dt className="text-xs text-zinc-400">当前并发</dt><dd className="mt-1 text-sm text-zinc-600">{detailAccount.active_requests ?? 0} / {detailAccount.concurrency_limit ?? 0}</dd></div>
+                  <div><dt className="text-xs text-zinc-400">添加时间</dt><dd className="mt-1 text-sm text-zinc-600">{formatDateTime(detailAccount.created_at)}</dd></div>
                   <div><dt className="text-xs text-zinc-400">最近同步</dt><dd className="mt-1 text-sm text-zinc-600">{formatDateTime(detailAccount.last_sync_at)}</dd></div>
                   <div><dt className="text-xs text-zinc-400">最近错误</dt><dd className="mt-1 break-words text-sm text-zinc-600">{detailAccount.last_error || '—'}</dd></div>
                 </dl>

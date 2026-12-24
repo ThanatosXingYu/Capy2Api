@@ -136,6 +136,13 @@ func (p *Proxy) Stats() LimiterSnapshot {
 	return snapshot
 }
 
+func (p *Proxy) AccountConcurrency(accountID string) (int, int) {
+	if p == nil || p.limiter == nil {
+		return 0, 0
+	}
+	return p.limiter.AccountActive(accountID), p.limiter.AccountLimit(accountID)
+}
+
 func (p *Proxy) StatsLine() string {
 	return p.limiter.StatsLine()
 }
