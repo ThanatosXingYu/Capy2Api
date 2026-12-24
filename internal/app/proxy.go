@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -754,7 +755,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 					key := strings.TrimSpace(call.Function.Name) + "\x00" + normalizeDuplicateArguments(call.Function.Arguments)
 					if _, ok := priorToolResults[key]; ok {
 						duplicateCalls = append(duplicateCalls, call)
-						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s reason=identical_mutating_call", requestID, route.Account.ID, call.Function.Name)
+						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s reason=identical_mutating_call args=%s", requestID, route.Account.ID, call.Function.Name, truncateLogValue(strings.TrimSpace(call.Function.Arguments), 200))
 						continue
 					}
 					remaining = append(remaining, call)
@@ -985,6 +986,9 @@ func classifyOutcome(status int, errText string, clientDisconnected bool) string
 	if status == http.StatusTooManyRequests && strings.Contains(lower, "quota") {
 		return "insufficient_quota"
 	}
+	if status == http.StatusBadGateway && (strings.Contains(lower, "repeated a tool call") || strings.Contains(lower, "repeated a tool result") || strings.Contains(lower, "built-in tool")) {
+		return "tool_protocol_error"
+	}
 	if status >= 500 {
 		return "upstream_error"
 	}
@@ -1109,7 +1113,137 @@ func waitClientToolNames(spec *toolCallingSpec) []string {
 }
 
 func isReadOnlyToolCall(call chatToolCall) bool {
-	return isReadOnlyToolName(call.Function.Name)
+	if isReadOnlyToolName(call.Function.Name) {
+		return true
+	}
+	if isBashToolName(call.Function.Name) {
+		return isReadOnlyBashCommand(bashCommandFromArguments(call.Function.Arguments))
+	}
+	return false
+}
+
+func isBashToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "bash", "shell", "exec", "run_command", "run_shell_command":
+		return true
+	default:
+		return false
+	}
+}
+
+func bashCommandFromArguments(raw string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(raw), &args) != nil {
+		return ""
+	}
+	for _, key := range []string{"command", "cmd", "script"} {
+		if value, ok := args[key].(string); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func isReadOnlyBashCommand(command string) bool {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return false
+	}
+	sanitized := strings.ReplaceAll(command, "2>&1", "")
+	sanitized = strings.ReplaceAll(sanitized, "2>/dev/null", "")
+	sanitized = strings.ReplaceAll(sanitized, ">/dev/null", "")
+	if strings.Contains(sanitized, ">") || strings.Contains(sanitized, "$(") || strings.Contains(sanitized, "`") {
+		return false
+	}
+	segments := splitShellSegments(sanitized)
+	if len(segments) == 0 {
+		return false
+	}
+	for _, segment := range segments {
+		if !isReadOnlyShellSegment(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+func splitShellSegments(command string) []string {
+	replacer := strings.NewReplacer("&&", "\n", "||", "\n", ";", "\n", "|", "\n")
+	parts := strings.Split(replacer.Replace(command), "\n")
+	segments := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			segments = append(segments, trimmed)
+		}
+	}
+	return segments
+}
+
+func isReadOnlyShellSegment(segment string) bool {
+	fields := strings.Fields(strings.TrimSpace(segment))
+	for len(fields) > 0 && strings.Contains(fields[0], "=") && !strings.HasPrefix(fields[0], "-") {
+		fields = fields[1:]
+	}
+	if len(fields) == 0 {
+		return true
+	}
+	command := strings.ToLower(filepath.Base(fields[0]))
+	args := fields[1:]
+	switch command {
+	case "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "stat", "file", "wc", "pwd",
+		"echo", "printf", "test", "[", "true", "false", ":", "which", "whereis", "type", "sort", "uniq",
+		"cut", "tr", "jq", "date", "uname", "whoami", "id", "ps", "df", "du", "free", "cd",
+		"basename", "dirname", "realpath", "readlink":
+		return true
+	case "find":
+		for _, arg := range args {
+			if arg == "-exec" || arg == "-execdir" || arg == "-delete" || arg == "-ok" {
+				return false
+			}
+		}
+		return true
+	case "sed":
+		for _, arg := range args {
+			if arg == "-i" || strings.HasPrefix(arg, "-i") || arg == "--in-place" || strings.HasPrefix(arg, "--in-place=") {
+				return false
+			}
+		}
+		return true
+	case "git":
+		return isReadOnlyGitCommand(args)
+	case "docker":
+		return len(args) > 0 && (args[0] == "ps" || args[0] == "logs" || args[0] == "inspect" || args[0] == "images" || args[0] == "version" || args[0] == "info")
+	case "node", "python", "python3", "go", "npm", "pip", "pip3":
+		return len(args) > 0 && (args[0] == "--version" || args[0] == "-v" || args[0] == "-V" || args[0] == "version" || args[0] == "ls" || args[0] == "list")
+	default:
+		return false
+	}
+}
+
+func isReadOnlyGitCommand(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	for _, arg := range args[1:] {
+		if strings.HasPrefix(arg, "--output") {
+			return false
+		}
+	}
+	switch args[0] {
+	case "status", "log", "diff", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "shortlog", "reflog":
+		return true
+	case "branch":
+		for _, arg := range args[1:] {
+			if arg == "-d" || arg == "-D" || arg == "-m" || arg == "-M" || arg == "-c" || arg == "-C" || arg == "--delete" || arg == "--move" || arg == "--copy" {
+				return false
+			}
+		}
+		return true
+	case "remote":
+		return len(args) == 1 || (len(args) > 1 && (args[1] == "-v" || args[1] == "show" || args[1] == "get-url"))
+	default:
+		return false
+	}
 }
 
 func isReadOnlyToolName(name string) bool {
@@ -2115,11 +2249,16 @@ func isToolResultEcho(content string, results []string) bool {
 }
 
 func (p *Proxy) ensureDeviceForError(requestID string, route ModelRoute, runErr *capyRunError) {
-	if p.devicePool == nil || runErr == nil || runErr.Code != "device_offline" {
+	if p.devicePool == nil || runErr == nil {
+		return
+	}
+	switch runErr.Code {
+	case "device_offline", "model_unavailable":
+	default:
 		return
 	}
 	if p.devicePool.EnsureModelDevice(route.Upstream, false) {
-		log.Printf("device_pool_ensure request_id=%s account=%s model=%s reason=device_offline", requestID, route.Account.ID, route.Upstream)
+		log.Printf("device_pool_ensure request_id=%s account=%s model=%s reason=%s", requestID, route.Account.ID, route.Upstream, runErr.Code)
 	}
 }
 

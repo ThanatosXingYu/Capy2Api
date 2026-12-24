@@ -398,8 +398,8 @@ func TestIgnorableBuiltinToolReturnsProtocolError(t *testing.T) {
 func TestDuplicateToolCallSuppressed(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")
-	env.setAssistantText(`{"tool_calls":[{"name":"Bash","arguments":{"command":"echo hello"}}]}`)
-	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run echo"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"echo hello\"}"},{"type":"function_call_output","call_id":"call_1","output":"hello"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
+	env.setAssistantText(`{"tool_calls":[{"name":"Bash","arguments":{"command":"touch /tmp/capy-marker"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run touch"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"touch /tmp/capy-marker\"}"},{"type":"function_call_output","call_id":"call_1","output":"done"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
 	recorder := env.proxyRequest("/v1/responses", body)
 	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "invalid_tool_continuation") {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
@@ -430,6 +430,88 @@ func TestReadOnlyDuplicateToolCallAllowed(t *testing.T) {
 	}
 	if !strings.Contains(recorder.Body.String(), `"type":"function_call"`) || !strings.Contains(recorder.Body.String(), "lease_status") {
 		t.Fatalf("read-only duplicate call should be returned to the client:\n%s", recorder.Body.String())
+	}
+}
+
+func TestReadOnlyBashDuplicateToolCallAllowed(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setAssistantText(`{"tool_calls":[{"name":"Bash","arguments":{"command":"ls -la"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"List files"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"ls -la\"}"},{"type":"function_call_output","call_id":"call_1","output":"total 0"},{"role":"user","content":"List again."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `"type":"function_call"`) || !strings.Contains(recorder.Body.String(), "ls -la") {
+		t.Fatalf("read-only Bash duplicate call should be returned to the client:\n%s", recorder.Body.String())
+	}
+}
+
+func TestIsReadOnlyBashCommand(t *testing.T) {
+	readOnly := []string{
+		"ls -la",
+		"cat README.md",
+		"grep -rn foo . 2>/dev/null | head -20",
+		"git status --short",
+		"git diff --stat",
+		"sed -n '1,20p' file.txt",
+		"find . -name '*.go'",
+		"cd /tmp && ls",
+		"echo hello",
+	}
+	for _, command := range readOnly {
+		if !isReadOnlyBashCommand(command) {
+			t.Fatalf("expected read-only Bash command: %q", command)
+		}
+	}
+	mutating := []string{
+		"touch /tmp/capy-marker",
+		"rm -rf /tmp/x",
+		"echo hi > file.txt",
+		"cp -r /tmp/a /tmp/b",
+		"test -e '/tmp/a' && cp -r /tmp/a /tmp/b",
+		"git commit -m test",
+		"git branch -D old",
+		"sed -i 's/a/b/' file.txt",
+		"find . -name '*.tmp' -delete",
+		"python -c 'print(1)'",
+		"curl -X POST http://example.com",
+		"ls $(pwd)",
+	}
+	for _, command := range mutating {
+		if isReadOnlyBashCommand(command) {
+			t.Fatalf("expected mutating Bash command: %q", command)
+		}
+	}
+}
+
+func TestClassifyOutcomeToolProtocolError(t *testing.T) {
+	for _, message := range []string{
+		"model repeated a tool call with an existing tool result instead of continuing",
+		"model repeated a tool result instead of continuing",
+		"model called Capy built-in tool wait; use the client-provided wait_for_lease or sleep function instead",
+	} {
+		if outcome := classifyOutcome(http.StatusBadGateway, message, false); outcome != "tool_protocol_error" {
+			t.Fatalf("classifyOutcome(%q) = %q, want tool_protocol_error", message, outcome)
+		}
+	}
+}
+
+func TestToolProtocolErrorDoesNotMarkAccountFailure(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	account := env.importAccount()
+	if err := env.store.RecordUsage(UsageRecord{
+		ID: "req_tool_protocol", AccountID: account.ID, Status: http.StatusBadGateway,
+		Outcome: "tool_protocol_error", Error: "model repeated a tool call with an existing tool result instead of continuing",
+	}); err != nil {
+		t.Fatalf("record usage: %v", err)
+	}
+	stored, _, _, err := env.store.Account(account.ID)
+	if err != nil {
+		t.Fatalf("load account: %v", err)
+	}
+	if stored.LastError != "" || stored.ConsecutiveErr != 0 {
+		t.Fatalf("tool protocol error marked account failure: last_error=%q consecutive_err=%d", stored.LastError, stored.ConsecutiveErr)
 	}
 }
 
@@ -652,9 +734,9 @@ func TestDuplicateToolCallMultiAccount50Runs(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")
 	env.importAccountWithCookie("test-cookie-2")
-	env.setAssistantTextForUser("user_1", `{"tool_calls":[{"name":"Bash","arguments":{"command":"echo hello"}}]}`)
+	env.setAssistantTextForUser("user_1", `{"tool_calls":[{"name":"Bash","arguments":{"command":"touch /tmp/capy-marker"}}]}`)
 	env.setAssistantTextForUser("user_2", "The command already ran; continuing with the next step.")
-	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run echo"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"echo hello\"}"},{"type":"function_call_output","call_id":"call_1","output":"hello"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run touch"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"touch /tmp/capy-marker\"}"},{"type":"function_call_output","call_id":"call_1","output":"done"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
 	for i := 0; i < 50; i++ {
 		recorder := env.proxyRequest("/v1/responses", body)
 		if recorder.Code != http.StatusOK {
