@@ -33,8 +33,11 @@ func TestModelRouterRequiresOnlineDevice(t *testing.T) {
 		t.Fatalf("offline account error = %v, want noOnlineDeviceError for %s", err, testAdsModel)
 	}
 	recorder := env.proxyRequest("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, testAdsModel))
-	if recorder.Code != http.StatusTooManyRequests {
-		t.Fatalf("offline proxy status = %d, want 429, body = %s", recorder.Code, recorder.Body.String())
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("offline proxy status = %d, want 503, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "account_unavailable") {
+		t.Fatalf("offline proxy body = %s", recorder.Body.String())
 	}
 	if !strings.Contains(recorder.Body.String(), "online device") {
 		t.Fatalf("offline proxy body = %s", recorder.Body.String())

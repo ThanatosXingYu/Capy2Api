@@ -32,6 +32,10 @@ func (a *API) SetDevicePool(pool *DevicePool) {
 	a.devicePool = pool
 }
 
+func (a *API) HandleStats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, a.proxy.Stats())
+}
+
 func (a *API) triggerDevicePool() {
 	if a.devicePool != nil {
 		a.devicePool.Trigger()

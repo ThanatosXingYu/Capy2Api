@@ -58,6 +58,7 @@ func Run(frontendAssets fs.FS, version string) error {
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/dashboard", api.HandleDashboard)
+	adminMux.HandleFunc("GET /api/stats", api.HandleStats)
 	adminMux.HandleFunc("GET /api/audit", api.HandleAudits)
 	adminMux.HandleFunc("GET /api/audit/{id}", api.HandleAuditDetail)
 	adminMux.HandleFunc("POST /api/audit/cleanup/records", api.HandleAuditRecordCleanup)
