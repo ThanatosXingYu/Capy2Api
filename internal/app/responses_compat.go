@@ -176,6 +176,8 @@ func responsesInputToMessages(input any) ([]any, error) {
 func responsesItemsToMessages(items []any) ([]any, error) {
 	messages := make([]any, 0, len(items))
 	pendingCalls := make([]any, 0)
+	seenCalls := map[string]bool{}
+	seenOutputs := map[string]bool{}
 	flushCalls := func() {
 		if len(pendingCalls) == 0 {
 			return
@@ -197,9 +199,17 @@ func responsesItemsToMessages(items []any) ([]any, error) {
 			name, _ := item["name"].(string)
 			arguments := responsesArgumentsString(item["arguments"])
 			callID, _ := item["call_id"].(string)
+			if strings.TrimSpace(callID) == "" {
+				callID, _ = item["id"].(string)
+			}
+			callID = strings.TrimSpace(callID)
 			if name == "" || callID == "" {
 				return nil, errors.New("function_call input items require name and call_id")
 			}
+			if seenCalls[callID] {
+				continue
+			}
+			seenCalls[callID] = true
 			pendingCalls = append(pendingCalls, map[string]any{
 				"id": callID, "type": "function",
 				"function": map[string]any{"name": name, "arguments": arguments},
@@ -207,9 +217,17 @@ func responsesItemsToMessages(items []any) ([]any, error) {
 		case "function_call_output":
 			flushCalls()
 			callID, _ := item["call_id"].(string)
+			if strings.TrimSpace(callID) == "" {
+				callID, _ = item["id"].(string)
+			}
+			callID = strings.TrimSpace(callID)
 			if callID == "" {
 				return nil, errors.New("function_call_output input items require call_id")
 			}
+			if seenOutputs[callID] {
+				continue
+			}
+			seenOutputs[callID] = true
 			messages = append(messages, map[string]any{
 				"role": "tool", "tool_call_id": callID, "content": stringifyContent(item["output"]),
 			})

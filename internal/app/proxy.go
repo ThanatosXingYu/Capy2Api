@@ -24,6 +24,7 @@ type Proxy struct {
 	capy       *CapyClient
 	devicePool *DevicePool
 	limiter    *RequestLimiter
+	health     *AccountHealthTracker
 	onBanned   func()
 }
 
@@ -112,11 +113,26 @@ func (w *auditResponseWriter) Snapshot() (status int, headersAt, firstWriteAt, l
 }
 
 func NewProxy(config *ConfigManager, store *Store, router *ModelRouter, capy *CapyClient) *Proxy {
-	return &Proxy{config: config, store: store, router: router, capy: capy, limiter: NewRequestLimiter()}
+	health := NewAccountHealthTracker()
+	limiter := NewRequestLimiter()
+	limiter.SetHealthTracker(health)
+	if router != nil {
+		router.SetHealthTracker(health)
+		router.SetLimiter(limiter)
+	}
+	return &Proxy{config: config, store: store, router: router, capy: capy, limiter: limiter, health: health}
+}
+
+func (p *Proxy) Health() *AccountHealthTracker {
+	return p.health
 }
 
 func (p *Proxy) Stats() LimiterSnapshot {
-	return p.limiter.Snapshot()
+	snapshot := p.limiter.Snapshot()
+	if p.store != nil {
+		snapshot.AccountStats = accountUsageStats(p.store.UsageRecords())
+	}
+	return snapshot
 }
 
 func (p *Proxy) StatsLine() string {
@@ -459,6 +475,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		routes = filtered
 	}
 	toolInstructions := buildToolInstructions(toolSpec)
+	priorToolResults := collectPriorToolResults(chatPayload["messages"])
 
 	systemPrompt := ""
 	if config.SystemPromptEnabled {
@@ -485,35 +502,36 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	requestContext, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	selectedIndex := 0
-	var release func()
-	for index, route := range routes {
-		if acquired, ok := p.limiter.TryAcquire(route.Account.ID); ok {
-			selectedIndex = index
-			release = acquired
-			break
-		}
-	}
-	if release == nil {
-		release, err = p.limiter.Acquire(requestContext, requestID, routes[0].Account.ID)
-		if err != nil {
-			if errors.Is(err, errQueueTimeout) {
-				audit.Error = fmt.Sprintf("request queue timeout after %s; all accounts are busy", queueTimeout)
-				writeOpenAIError(w, http.StatusServiceUnavailable, "queue_timeout", audit.Error)
-				return
-			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				audit.Error = "client disconnected while waiting in queue"
-				writeOpenAIError(w, 499, "client_disconnected", audit.Error)
-				return
-			}
-			audit.Error = err.Error()
+	acquiredAccountID, release, err := p.limiter.AcquireAny(requestContext, requestID, routeAccountIDs(routes))
+	if err != nil {
+		if errors.Is(err, errQueueTimeout) {
+			audit.Error = fmt.Sprintf("request queue timeout after %s; all accounts are busy", queueTimeout)
 			writeOpenAIError(w, http.StatusServiceUnavailable, "queue_timeout", audit.Error)
 			return
 		}
-		selectedIndex = 0
+		if errors.Is(err, errAccountUnavailable) {
+			audit.Error = "no healthy account is available for this model"
+			writeOpenAIError(w, http.StatusServiceUnavailable, "account_unavailable", audit.Error)
+			return
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			audit.Error = "client disconnected while waiting in queue"
+			writeOpenAIError(w, 499, "client_disconnected", audit.Error)
+			return
+		}
+		audit.Error = err.Error()
+		writeOpenAIError(w, http.StatusServiceUnavailable, "queue_timeout", audit.Error)
+		return
 	}
 	releaseSlot = release
+	selectedAccountID = acquiredAccountID
+	selectedIndex := 0
+	for index, route := range routes {
+		if route.Account.ID == acquiredAccountID {
+			selectedIndex = index
+			break
+		}
+	}
 	originalIndexes := make([]int, len(routes))
 	for index := range routes {
 		originalIndexes[index] = index
@@ -535,6 +553,26 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	}
 
 	bufferForTools := toolSpec != nil && streaming
+	var emitter capyEmitter = noopEmitter{}
+	if streaming {
+		if responsesCompat {
+			emitter = newResponsesStreamEmitter(w, routes[0], compatContext)
+		} else {
+			emitter = newChatStreamEmitter(w, requestID, routes[0].Requested)
+		}
+		if responsesCompat {
+			w.Header().Set(responsesFallbackHeader, "chat-completions")
+		}
+		if err := emitter.Start(); err != nil {
+			audit.Error = err.Error()
+			writeOpenAIError(w, http.StatusInternalServerError, "server_error", "streaming is not supported by this server")
+			return
+		}
+		stopHeartbeat = startStreamHeartbeat(emitter)
+	} else if responsesCompat {
+		w.Header().Set(responsesFallbackHeader, "chat-completions")
+	}
+
 	var lastRunErr *capyRunError
 	for routeIndex, route := range routes {
 		if routeIndex > 0 {
@@ -544,75 +582,89 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			}
 			releaseSlot, err = p.limiter.Acquire(requestContext, requestID, route.Account.ID)
 			if err != nil {
+				if errors.Is(err, errAccountUnavailable) {
+					lastRunErr = &capyRunError{Status: http.StatusServiceUnavailable, Code: "account_unavailable", Message: "no healthy account is available for this model"}
+					continue
+				}
 				if errors.Is(err, errQueueTimeout) {
-					audit.Error = fmt.Sprintf("request queue timeout after %s; all accounts are busy", queueTimeout)
-					writeOpenAIError(w, http.StatusServiceUnavailable, "queue_timeout", audit.Error)
-					return
+					lastRunErr = &capyRunError{Status: http.StatusServiceUnavailable, Code: "queue_timeout", Message: fmt.Sprintf("request queue timeout after %s; all accounts are busy", queueTimeout)}
+					break
 				}
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					audit.Error = "client disconnected while waiting in queue"
-					writeOpenAIError(w, 499, "client_disconnected", audit.Error)
+					if streaming && emitter.Started() {
+						_ = emitter.WriteError(&capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"})
+						logicalStatus = 499
+					} else {
+						writeOpenAIError(w, 499, "client_disconnected", audit.Error)
+					}
 					return
 				}
-				audit.Error = err.Error()
-				writeOpenAIError(w, http.StatusServiceUnavailable, "queue_timeout", audit.Error)
-				return
+				lastRunErr = &capyRunError{Status: http.StatusServiceUnavailable, Code: "queue_timeout", Message: err.Error()}
+				continue
 			}
 		}
 		originalIndex := originalIndexes[routeIndex]
 		audit.UpstreamModel = route.Upstream
 		audit.AccountID = route.Account.ID
 		selectedAccountID = route.Account.ID
+		state.jamCreated = false
+		state.jamFinished = false
+		state.upstreamCancelled = false
+		state.upstreamCancelOK = false
 		deviceID := p.capy.SelectDevice(route.Account, config.CapyDeviceID)
 
-		upstreamStartedAt = time.Now()
+		attemptStarted := time.Now()
+		var attemptFirstTokenAt time.Time
+		markAttemptFirstToken := func() {
+			if attemptFirstTokenAt.IsZero() {
+				attemptFirstTokenAt = time.Now()
+			}
+			markFirstToken()
+		}
+		upstreamStartedAt = attemptStarted
 		jam, err := p.capy.CreateJam(requestContext, route.Account.ID, route.Account.OrgID, route.Model.ID, reasoningMode, prompt, deviceID)
 		if err != nil {
 			upstreamEndedAt = time.Now()
 			runErr := p.mapCapyError(err)
+			p.recordAccountFailure(route.Account.ID, runErr.Code, 0, float64(time.Since(attemptStarted).Milliseconds()))
 			if isAccountRotationError(runErr) {
 				p.recordAccountRotationError(route.Account.ID, runErr)
-				lastRunErr = runErr
-				if routeIndex < len(routes)-1 {
-					continue
-				}
+			}
+			lastRunErr = runErr
+			if isRetryableRunError(runErr) && routeIndex < len(routes)-1 {
+				audit.RetryCount++
+				continue
 			}
 			audit.Error = runErr.Message
+			if streaming && emitter.Started() {
+				_ = emitter.WriteError(runErr)
+				logicalStatus = runErr.Status
+				return
+			}
 			writeOpenAIError(w, runErr.Status, runErr.Code, runErr.Message)
 			return
 		}
 		state.jamCreated = true
 		state.jamFinished = false
 
-		var emitter capyEmitter = noopEmitter{}
-		if streaming {
-			if responsesCompat {
-				emitter = newResponsesStreamEmitter(w, route, compatContext)
-			} else {
-				emitter = newChatStreamEmitter(w, requestID, route.Requested)
-			}
-			if responsesCompat {
-				w.Header().Set(responsesFallbackHeader, "chat-completions")
-			}
-			if err := emitter.Start(); err != nil {
-				audit.Error = err.Error()
-				writeOpenAIError(w, http.StatusInternalServerError, "server_error", "streaming is not supported by this server")
-				return
-			}
-			stopHeartbeat = startStreamHeartbeat(emitter)
-		} else if responsesCompat {
-			w.Header().Set(responsesFallbackHeader, "chat-completions")
-		}
-
-		result, runErr := p.runCapyJam(requestContext, requestID, route, jam.ID, emitter, markFirstToken, bufferForTools, state)
+		result, runErr := p.runCapyJam(requestContext, requestID, route, jam.ID, emitter, markAttemptFirstToken, bufferForTools, toolSpec, state)
 		upstreamEndedAt = time.Now()
 		if runErr != nil {
-			if isAccountRotationError(runErr) && (!streaming || !emitter.Started()) {
+			firstByteMS := 0.0
+			if !attemptFirstTokenAt.IsZero() {
+				firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
+			}
+			p.recordAccountFailure(route.Account.ID, runErr.Code, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
+			if isAccountRotationError(runErr) {
 				p.recordAccountRotationError(route.Account.ID, runErr)
-				lastRunErr = runErr
-				if routeIndex < len(routes)-1 {
-					continue
-				}
+			}
+			p.cancelJamIfNeeded(requestID, route, jam.ID, state)
+			lastRunErr = runErr
+			canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+			if canRetry && isRetryableRunError(runErr) {
+				audit.RetryCount++
+				continue
 			}
 			audit.Error = runErr.Message
 			if streaming && emitter.Started() {
@@ -629,22 +681,25 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 		if toolSpec != nil {
 			if toolErr := applyToolCallsToResult(&result, toolSpec); toolErr != nil {
-				if toolErr.Code == "empty_upstream_response" && routeIndex < len(routes)-1 && (!streaming || !emitter.Started()) {
-					lastRunErr = toolErr
-					continue
+				firstByteMS := 0.0
+				if !attemptFirstTokenAt.IsZero() {
+					firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
 				}
+				p.recordAccountFailure(route.Account.ID, toolErr.Code, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
 				if toolErr.Code == "model_tools_unsupported" {
 					p.recordAccountRotationError(route.Account.ID, toolErr)
 					log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=error tool_calls=- error=%s",
 						requestID, route.Account.ID, route.Upstream, result.UpstreamStopReason, toolErr.Message)
-					if routeIndex < len(routes)-1 && (!streaming || !emitter.Started()) {
-						lastRunErr = toolErr
-						continue
-					}
 				}
 				if toolErr.Code == "tool_call_unknown_tool" {
 					log.Printf("tool_call_unknown_tool request_id=%s account=%s upstream_model=%s error=%s available_tools=%s raw_upstream_response=%s",
 						requestID, route.Account.ID, route.Upstream, toolErr.Message, toolNames(toolSpec), truncateLogValue(result.Content, 4000))
+				}
+				lastRunErr = toolErr
+				canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+				if canRetry && isRetryableRunError(toolErr) {
+					audit.RetryCount++
+					continue
 				}
 				audit.Error = toolErr.Message
 				if streaming && emitter.Started() {
@@ -655,6 +710,26 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 				writeOpenAIError(w, toolErr.Status, toolErr.Code, toolErr.Message)
 				return
 			}
+			if len(result.ToolCalls) > 0 && len(priorToolResults) > 0 {
+				remaining := make([]chatToolCall, 0, len(result.ToolCalls))
+				duplicateResults := make([]string, 0, len(result.ToolCalls))
+				for _, call := range result.ToolCalls {
+					key := strings.TrimSpace(call.Function.Name) + "\x00" + normalizeDuplicateArguments(call.Function.Arguments)
+					if output, ok := priorToolResults[key]; ok {
+						duplicateResults = append(duplicateResults, output)
+						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s", requestID, route.Account.ID, call.Function.Name)
+						continue
+					}
+					remaining = append(remaining, call)
+				}
+				if len(remaining) == 0 && len(duplicateResults) > 0 {
+					result.ToolCalls = nil
+					result.FinishReason = "stop"
+					result.Content = "The tool result is: " + strings.Join(duplicateResults, "\n")
+				} else {
+					result.ToolCalls = remaining
+				}
+			}
 		}
 		if logToolRequest {
 			log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=%s tool_calls=%s content_chars=%d",
@@ -662,8 +737,11 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		}
 		if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
 			runErr := &capyRunError{Status: http.StatusBadGateway, Code: "empty_upstream_response", Message: "upstream returned an empty response"}
-			if routeIndex < len(routes)-1 && (!streaming || !emitter.Started()) {
-				lastRunErr = runErr
+			p.recordAccountFailure(route.Account.ID, runErr.Code, 0, float64(time.Since(attemptStarted).Milliseconds()))
+			lastRunErr = runErr
+			canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+			if canRetry {
+				audit.RetryCount++
 				continue
 			}
 			audit.Error = runErr.Message
@@ -685,13 +763,21 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 
 		if streaming {
 			if bufferForTools {
+				if result.Reasoning != "" {
+					if err := emitter.Reasoning(result.Reasoning); err != nil {
+						audit.Error = err.Error()
+						logicalStatus = 499
+						return
+					}
+					markAttemptFirstToken()
+				}
 				if result.Content != "" {
 					if err := emitter.Content(result.Content); err != nil {
 						audit.Error = err.Error()
 						logicalStatus = 499
 						return
 					}
-					markFirstToken()
+					markAttemptFirstToken()
 				}
 				if len(result.ToolCalls) > 0 {
 					if err := emitter.ToolCalls(result.ToolCalls); err != nil {
@@ -699,7 +785,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 						logicalStatus = 499
 						return
 					}
-					markFirstToken()
+					markAttemptFirstToken()
 				}
 			}
 			if err := emitter.Finish(result.FinishReason, result.Usage); err != nil {
@@ -709,7 +795,13 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 				} else {
 					logicalStatus = http.StatusInternalServerError
 				}
+				return
 			}
+			firstByteMS := 0.0
+			if !attemptFirstTokenAt.IsZero() {
+				firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
+			}
+			p.recordAccountSuccess(route.Account.ID, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
 			return
 		}
 
@@ -725,6 +817,11 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(converted)
+			firstByteMS := 0.0
+			if !attemptFirstTokenAt.IsZero() {
+				firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
+			}
+			p.recordAccountSuccess(route.Account.ID, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
 			return
 		}
 		chatBody := buildChatCompletionWithTools(requestID, route.Requested, result.Content, result.Reasoning, result.FinishReason, result.Usage, result.ToolCalls)
@@ -732,10 +829,20 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(chatBody)
+		firstByteMS := 0.0
+		if !attemptFirstTokenAt.IsZero() {
+			firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
+		}
+		p.recordAccountSuccess(route.Account.ID, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
 		return
 	}
 	if lastRunErr != nil {
 		audit.Error = lastRunErr.Message
+		if streaming && emitter.Started() {
+			_ = emitter.WriteError(lastRunErr)
+			logicalStatus = lastRunErr.Status
+			return
+		}
 		writeOpenAIError(w, lastRunErr.Status, lastRunErr.Code, lastRunErr.Message)
 		return
 	}
@@ -832,10 +939,13 @@ func calculateTokensPerSecond(record UsageRecord) float64 {
 	return math.Round(float64(record.OutputTokens)*1000/float64(durationMS)*100) / 100
 }
 
-var capyNoProgressTimeout = 300 * time.Second
+var capyNoProgressTimeout = 180 * time.Second
 var capyPollInterval = 350 * time.Millisecond
+var capyCreateJamTimeout = 30 * time.Second
+var capyEventsTimeout = 30 * time.Second
+var capyJamStatusTimeout = 15 * time.Second
 
-func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func(), bufferContent bool, state *requestState) (capyRunResult, *capyRunError) {
+func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRoute, jamID string, emitter capyEmitter, markFirstToken func(), bufferContent bool, toolSpec *toolCallingSpec, state *requestState) (capyRunResult, *capyRunError) {
 	result := capyRunResult{FinishReason: "stop"}
 	seen := map[string]bool{}
 	seenBlocks := map[string]bool{}
@@ -845,6 +955,7 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 	sawAssistant := false
 	finalSeen := false
 	consecutiveErrors := 0
+	consecutiveTimeouts := 0
 	pollInterval := capyPollInterval
 	lastWorkingText := ""
 
@@ -866,8 +977,20 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 			}
 			return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_idle_timeout", Message: fmt.Sprintf("Capy request made no progress for %s", capyNoProgressTimeout)}
 		}
-		page, err := p.capy.Events(ctx, route.Account.ID, route.Account.OrgID, jamID, lastEventID)
+		eventsCtx, cancelEvents := context.WithTimeout(ctx, capyEventsTimeout)
+		page, err := p.capy.Events(eventsCtx, route.Account.ID, route.Account.OrgID, jamID, lastEventID)
+		cancelEvents()
 		if err != nil {
+			if ctx.Err() != nil {
+				p.cancelJam(requestID, route, jamID, state)
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
+						return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy request timed out"}
+					}
+					return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_idle_timeout", Message: "Capy request timed out after output"}
+				}
+				return result, &capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"}
+			}
 			if capyCredentialsUnavailable(err) {
 				p.failAccount(route.Account.ID, err.Error(), true)
 				return result, &capyRunError{Status: http.StatusBadGateway, Code: "upstream_auth_error", Message: "Capy login state is invalid; re-import the __client cookie"}
@@ -877,12 +1000,22 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 				return result, &capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"}
 			}
 			if isTimeoutError(err) {
-				p.cancelJam(requestID, route, jamID, state)
-				if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
-					return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: "Capy event stream timed out"}
+				consecutiveTimeouts++
+				consecutiveErrors++
+				log.Printf("events_timeout request_id=%s account=%s jam_id=%s consecutive=%d timeout=%s", requestID, route.Account.ID, jamID, consecutiveTimeouts, capyEventsTimeout)
+				if consecutiveTimeouts >= 3 {
+					p.cancelJam(requestID, route, jamID, state)
+					if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
+						return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_timeout", Message: fmt.Sprintf("Capy event stream timed out after %s", capyEventsTimeout*3)}
+					}
+					return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_idle_timeout", Message: fmt.Sprintf("Capy event stream timed out after output for %s", capyEventsTimeout*3)}
 				}
-				return result, &capyRunError{Status: http.StatusGatewayTimeout, Code: "upstream_idle_timeout", Message: "Capy event stream timed out after output"}
+				if !sleepContext(ctx, pollInterval) {
+					continue
+				}
+				continue
 			}
+			consecutiveTimeouts = 0
 			consecutiveErrors++
 			if consecutiveErrors >= 3 {
 				code := "upstream_error"
@@ -897,6 +1030,7 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 			continue
 		}
 		consecutiveErrors = 0
+		consecutiveTimeouts = 0
 		items := append([]CapyEvent(nil), page.Items...)
 		sortCapyEvents(items)
 		for _, event := range items {
@@ -916,6 +1050,7 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 					continue
 				}
 				newContent := false
+			blocksLoop:
 				for _, block := range assistant.Blocks {
 					blockKey := strings.TrimSpace(block.ID)
 					if blockKey != "" {
@@ -929,11 +1064,13 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 					case "thinking":
 						if block.Text != "" && !contentAlreadyEmitted(result.Reasoning, block.Text) {
 							result.Reasoning += block.Text
-							if err := emitter.Reasoning(block.Text); err != nil {
-								p.cancelJam(requestID, route, jamID, state)
-								return result, &capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"}
+							if !bufferContent {
+								if err := emitter.Reasoning(block.Text); err != nil {
+									p.cancelJam(requestID, route, jamID, state)
+									return result, &capyRunError{Status: 499, Code: "client_disconnected", Message: "client disconnected"}
+								}
+								markFirstToken()
 							}
-							markFirstToken()
 						}
 					case "text":
 						if block.Text != "" && !contentAlreadyEmitted(result.Content, block.Text) {
@@ -970,6 +1107,36 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 							}
 						case "end_turn":
 							finalSeen = true
+						default:
+							if toolSpec != nil && strings.TrimSpace(block.ToolName) != "" {
+								if calls, ok := nativeToolCallToClientCalls(block, toolSpec); ok && len(calls) > 0 {
+									convertedNames := make([]string, 0, len(calls))
+									rawCalls := make([]any, 0, len(calls))
+									for _, call := range calls {
+										convertedNames = append(convertedNames, call.Function.Name)
+										rawCalls = append(rawCalls, map[string]any{"name": call.Function.Name, "arguments": json.RawMessage(call.Function.Arguments)})
+									}
+									log.Printf("native_tool_use_converted request_id=%s account=%s tool=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, strings.Join(convertedNames, ","))
+									payload := map[string]any{"tool_calls": rawCalls}
+									if encoded, err := json.Marshal(payload); err == nil {
+										if strings.TrimSpace(result.Content) != "" {
+											result.Content += string([]byte{10})
+										}
+										result.Content += string(encoded)
+										result.FinishReason = "tool_calls"
+										p.cancelJam(requestID, route, jamID, state)
+										finalSeen = true
+										break blocksLoop
+									}
+								}
+								clientTools := make([]string, 0, len(toolSpec.Tools))
+								for _, tool := range toolSpec.Tools {
+									clientTools = append(clientTools, tool.Name)
+								}
+								log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
+								p.cancelJam(requestID, route, jamID, state)
+								return result, &capyRunError{Status: http.StatusBadGateway, Code: "model_called_builtin_tool", Message: "model called Capy built-in tool " + block.ToolName + "; only the provided functions are allowed"}
+							}
 						}
 					}
 				}
@@ -1011,7 +1178,9 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 		if finalSeen {
 			break
 		}
-		jam, jamErr := p.capy.Jam(ctx, route.Account.ID, route.Account.OrgID, jamID)
+		jamCtx, cancelJamStatus := context.WithTimeout(ctx, capyJamStatusTimeout)
+		jam, jamErr := p.capy.Jam(jamCtx, route.Account.ID, route.Account.OrgID, jamID)
+		cancelJamStatus()
 		if jamErr == nil {
 			status := strings.ToLower(strings.TrimSpace(jam.Status))
 			runStatus := strings.ToLower(strings.TrimSpace(jam.RunStatus))
@@ -1332,6 +1501,16 @@ func (p *Proxy) failAccount(accountID, reason string, disable bool) {
 	}
 }
 
+func routeAccountIDs(routes []ModelRoute) []string {
+	ids := make([]string, 0, len(routes))
+	for _, route := range routes {
+		if route.Account.ID != "" {
+			ids = append(ids, route.Account.ID)
+		}
+	}
+	return ids
+}
+
 func isAccountRotationError(runErr *capyRunError) bool {
 	if runErr == nil {
 		return false
@@ -1341,6 +1520,83 @@ func isAccountRotationError(runErr *capyRunError) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func isRetryableRunError(runErr *capyRunError) bool {
+	if runErr == nil {
+		return false
+	}
+	switch runErr.Code {
+	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline",
+		"upstream_timeout", "upstream_idle_timeout", "upstream_stream_error", "upstream_error", "empty_upstream_response",
+		"tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid",
+		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Proxy) cancelJamIfNeeded(requestID string, route ModelRoute, jamID string, state *requestState) {
+	if state == nil || !state.jamCreated || state.jamFinished || state.upstreamCancelled {
+		return
+	}
+	p.cancelJam(requestID, route, jamID, state)
+}
+
+func (p *Proxy) recordAccountSuccess(accountID string, firstByteMS, latencyMS float64) {
+	if p.health == nil || accountID == "" {
+		return
+	}
+	update := p.health.RecordSuccess(accountID, firstByteMS, latencyMS)
+	if update.ClearedCooldown {
+		p.clearAccountCooldown(accountID)
+	}
+}
+
+func (p *Proxy) recordAccountFailure(accountID, code string, firstByteMS, latencyMS float64) {
+	if p.health == nil || accountID == "" || !isAccountHealthFailureCode(code) {
+		return
+	}
+	update := p.health.RecordFailure(accountID, code, firstByteMS, latencyMS)
+	if update.NewlyCooling && update.CooldownUntil != nil {
+		p.setAccountCooldown(accountID, *update.CooldownUntil, code)
+	}
+}
+
+func isAccountHealthFailureCode(code string) bool {
+	switch code {
+	case "upstream_timeout", "upstream_idle_timeout", "upstream_stream_error", "upstream_error",
+		"empty_upstream_response", "tool_call_protocol_error", "tool_call_unknown_tool",
+		"tool_call_arguments_invalid", "parallel_tool_calls_disabled", "tool_choice_violation",
+		"device_offline", "rate_limit_exceeded", "account_suspended", "upstream_auth_error":
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Proxy) setAccountCooldown(accountID string, until time.Time, reason string) {
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		account.CooldownUntil = &until
+		account.LastError = reason
+		return nil
+	})
+	if err != nil {
+		log.Printf("mark cooling account %s: %v", accountID, err)
+	}
+}
+
+func (p *Proxy) clearAccountCooldown(accountID string) {
+	_, err := p.store.UpdateAccount(accountID, func(account *Account) error {
+		if account.CooldownUntil != nil {
+			account.CooldownUntil = nil
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("clear cooling account %s: %v", accountID, err)
 	}
 }
 
@@ -1470,9 +1726,11 @@ type chatMessage struct {
 	ReasoningContent string          `json:"reasoning_content"`
 	EncryptedContent string          `json:"encrypted_content"`
 	ToolCallID       string          `json:"tool_call_id"`
+	CallID           string          `json:"call_id"`
 	Name             string          `json:"name"`
 	ToolCalls        []struct {
 		ID       string `json:"id"`
+		CallID   string `json:"call_id"`
 		Type     string `json:"type"`
 		Function struct {
 			Name      string `json:"name"`
@@ -1483,6 +1741,72 @@ type chatMessage struct {
 
 func buildCapyPrompt(rawMessages json.RawMessage, systemPrompt string) (string, error) {
 	return buildCapyPromptWithTools(rawMessages, systemPrompt, "")
+}
+
+func collectPriorToolResults(rawMessages json.RawMessage) map[string]string {
+	results := map[string]string{}
+	if len(bytes.TrimSpace(rawMessages)) == 0 {
+		return results
+	}
+	var messages []chatMessage
+	if json.Unmarshal(rawMessages, &messages) != nil {
+		return results
+	}
+	callKeys := map[string]string{}
+	for _, message := range messages {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "assistant") {
+			continue
+		}
+		for _, call := range message.ToolCalls {
+			callID := strings.TrimSpace(call.ID)
+			if callID == "" {
+				callID = strings.TrimSpace(call.CallID)
+			}
+			name := strings.TrimSpace(call.Function.Name)
+			if callID == "" || name == "" {
+				continue
+			}
+			callKeys[callID] = name + "\x00" + normalizeDuplicateArguments(call.Function.Arguments)
+		}
+	}
+	for _, message := range messages {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "tool") {
+			continue
+		}
+		callID := strings.TrimSpace(message.ToolCallID)
+		if callID == "" {
+			callID = strings.TrimSpace(message.CallID)
+		}
+		key, ok := callKeys[callID]
+		if !ok {
+			continue
+		}
+		content := strings.TrimSpace(chatMessageText(message.Content))
+		if content == "" {
+			continue
+		}
+		if len(content) > 4000 {
+			content = content[:4000] + "..."
+		}
+		results[key] = content
+	}
+	return results
+}
+
+func normalizeDuplicateArguments(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "{}"
+	}
+	var value any
+	if json.Unmarshal([]byte(trimmed), &value) != nil {
+		return trimmed
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return trimmed
+	}
+	return string(encoded)
 }
 
 func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolInstructions string) (string, error) {
@@ -1535,18 +1859,25 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 	}
 	builder.WriteString("The following is a conversation transcript. Continue as the assistant and respond to the latest message.\n\n")
 	callNames := map[string]string{}
+	seenCallIDs := map[string]bool{}
 	for _, message := range conversation {
 		if !strings.EqualFold(strings.TrimSpace(message.Role), "assistant") {
 			continue
 		}
 		for _, call := range message.ToolCalls {
 			id := strings.TrimSpace(call.ID)
+			if id == "" {
+				id = strings.TrimSpace(call.CallID)
+			}
 			name := strings.TrimSpace(call.Function.Name)
-			if id != "" && name != "" {
+			if id != "" && name != "" && !seenCallIDs[id] {
 				callNames[id] = name
+				seenCallIDs[id] = true
 			}
 		}
 	}
+	seenCallIDs = map[string]bool{}
+	seenToolResults := map[string]bool{}
 	for _, message := range conversation {
 		role := strings.ToLower(strings.TrimSpace(message.Role))
 		label := "User"
@@ -1558,11 +1889,20 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 		case "system", "developer":
 			label = "System"
 		}
-		if role == "tool" && strings.TrimSpace(message.ToolCallID) != "" {
+		if role == "tool" {
 			callID := strings.TrimSpace(message.ToolCallID)
-			label = "Tool result [" + callID + "]"
-			if name := callNames[callID]; name != "" {
-				label += " (" + name + ")"
+			if callID == "" {
+				callID = strings.TrimSpace(message.CallID)
+			}
+			if callID != "" {
+				if seenToolResults[callID] {
+					continue
+				}
+				seenToolResults[callID] = true
+				label = "Tool result [" + callID + "]"
+				if name := callNames[callID]; name != "" {
+					label += " (" + name + ")"
+				}
 			}
 		}
 		if role == "assistant" && strings.TrimSpace(message.ReasoningContent) != "" {
@@ -1588,10 +1928,20 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 				if name == "" {
 					continue
 				}
+				callID := strings.TrimSpace(call.ID)
+				if callID == "" {
+					callID = strings.TrimSpace(call.CallID)
+				}
+				if callID != "" {
+					if seenCallIDs[callID] {
+						continue
+					}
+					seenCallIDs[callID] = true
+				}
 				builder.WriteString("Assistant tool call")
-				if strings.TrimSpace(call.ID) != "" {
+				if callID != "" {
 					builder.WriteString(" [")
-					builder.WriteString(strings.TrimSpace(call.ID))
+					builder.WriteString(callID)
 					builder.WriteString("]")
 				}
 				builder.WriteString(": ")
@@ -1607,7 +1957,9 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 	case "tool":
 		builder.WriteString("The latest message is a tool result. Use the tool result(s) above to answer the user's request. Do not repeat a function call that already has a matching tool result with the same name and arguments. If no further function call is needed, reply with the final answer in plain text.")
 	case "user":
-		if strings.TrimSpace(toolInstructions) != "" {
+		if len(seenToolResults) > 0 {
+			builder.WriteString("A tool result is already present in the transcript. Do not repeat a function call that already has a matching tool result with the same name and arguments. Use the tool result to answer the user's latest message in plain text unless a different function is genuinely required.")
+		} else if strings.TrimSpace(toolInstructions) != "" {
 			builder.WriteString("If the user's latest message requires a function call, reply with only the JSON object described in the system instructions. Otherwise answer normally in plain text.")
 		}
 	case "assistant":

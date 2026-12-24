@@ -1099,10 +1099,10 @@ func (s *Store) RecordUsage(record UsageRecord) error {
 			account.InputTokens += record.InputTokens
 			account.OutputTokens += record.OutputTokens
 			account.LastUsedAt = &record.Timestamp
-			if record.Status >= 200 && record.Status < 400 {
+			if record.Status >= 200 && record.Status < 400 && record.Outcome != "client_disconnected" {
 				account.ConsecutiveErr = 0
 				account.LastError = ""
-			} else {
+			} else if record.Outcome == "" || record.Outcome == "upstream_error" || record.Outcome == "upstream_timeout" || record.Outcome == "upstream_idle_timeout" || record.Outcome == "account_unavailable" || record.Outcome == "insufficient_quota" {
 				account.ConsecutiveErr++
 				account.LastError = record.Error
 			}

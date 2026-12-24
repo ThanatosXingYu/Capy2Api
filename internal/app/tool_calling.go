@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 type chatToolDefinition struct {
@@ -158,10 +161,11 @@ Function-calling rules:
 - Do not wrap the JSON in markdown code fences.
 - Do not include any text before or after the JSON when calling functions.
 - To call multiple functions in parallel, include multiple objects in "tool_calls".
-- Never call Capy built-in tools such as message_user or end_turn. Only the functions listed in "Available functions" are valid.
+- Never call any Capy built-in tool, including execute, bash, transfer_files, wait, message_user, or end_turn. You do not have access to Capy's native tools for this request. Only the functions listed in "Available functions" are valid; the API client will execute them on the user's behalf.
 - Never repeat a function call that already has a matching tool result with the same name and arguments in the conversation.
 - If the latest message is a tool result, use it to answer the user's request. Only call another function if it is genuinely required.
 - If no function is needed, answer normally in plain text.
+- Reminder: do not call execute or any Capy built-in tool. Respond with the JSON tool_calls object or plain text only.
 `)
 	switch spec.ToolChoice {
 	case "required":
@@ -309,11 +313,11 @@ func parseWrappedToolCallItems(items []any, spec *toolCallingSpec, depth int) ([
 			}
 			continue
 		}
-		call, err := parseToolCallItem(item, spec)
+		parsed, err := parseToolCallItems([]any{item}, spec, depth)
 		if err != nil {
 			return nil, "", err
 		}
-		calls = append(calls, call)
+		calls = append(calls, parsed...)
 	}
 	return calls, strings.Join(remainingParts, "\n"), nil
 }
@@ -546,13 +550,9 @@ func normalizeToolCalls(value any, spec *toolCallingSpec) ([]chatToolCall, bool,
 			if !ok {
 				return nil, true, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "tool_calls must be an array"}
 			}
-			calls := make([]chatToolCall, 0, len(items))
-			for _, item := range items {
-				call, err := parseToolCallItem(item, spec)
-				if err != nil {
-					return nil, true, err
-				}
-				calls = append(calls, call)
+			calls, err := parseToolCallItems(items, spec, 0)
+			if err != nil {
+				return nil, true, err
 			}
 			return calls, true, nil
 		}
@@ -561,33 +561,29 @@ func normalizeToolCalls(value any, spec *toolCallingSpec) ([]chatToolCall, bool,
 			if !ok {
 				return nil, true, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "function_call must be an object or array"}
 			}
-			calls := make([]chatToolCall, 0, len(items))
-			for _, item := range items {
-				call, err := parseToolCallItem(item, spec)
-				if err != nil {
-					return nil, true, err
-				}
-				calls = append(calls, call)
+			calls, err := parseToolCallItems(items, spec, 0)
+			if err != nil {
+				return nil, true, err
 			}
 			return calls, true, nil
 		}
 		if _, exists := typed["function"]; exists {
-			call, err := parseToolCallItem(typed, spec)
+			calls, err := parseToolCallItems([]any{typed}, spec, 0)
 			if err != nil {
 				return nil, true, err
 			}
-			return []chatToolCall{call}, true, nil
+			return calls, true, nil
 		}
 		if name, _ := typed["name"].(string); name != "" {
 			if _, exists := typed["arguments"]; exists {
 				if !spec.hasTool(name) {
 					return nil, false, nil
 				}
-				call, err := parseToolCallItem(typed, spec)
+				calls, err := parseToolCallItems([]any{typed}, spec, 0)
 				if err != nil {
 					return nil, true, err
 				}
-				return []chatToolCall{call}, true, nil
+				return calls, true, nil
 			}
 		}
 		return nil, false, nil
@@ -595,13 +591,9 @@ func normalizeToolCalls(value any, spec *toolCallingSpec) ([]chatToolCall, bool,
 		if len(typed) == 0 {
 			return nil, false, nil
 		}
-		calls := make([]chatToolCall, 0, len(typed))
-		for _, item := range typed {
-			call, err := parseToolCallItem(item, spec)
-			if err != nil {
-				return nil, true, err
-			}
-			calls = append(calls, call)
+		calls, err := parseToolCallItems(typed, spec, 0)
+		if err != nil {
+			return nil, true, err
 		}
 		return calls, true, nil
 	default:
@@ -618,10 +610,104 @@ func (s *toolCallingSpec) hasTool(name string) bool {
 	return false
 }
 
+func parseToolCallItems(items []any, spec *toolCallingSpec, depth int) ([]chatToolCall, error) {
+	calls := make([]chatToolCall, 0, len(items))
+	for _, raw := range items {
+		if raw == nil {
+			continue
+		}
+		if nested, ok := raw.([]any); ok {
+			inner, err := parseToolCallItems(nested, spec, depth)
+			if err != nil {
+				return nil, err
+			}
+			calls = append(calls, inner...)
+			continue
+		}
+		if text, isMessageUser := capyMessageUserText(raw); isMessageUser {
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			inner, _, err := parseToolCallsFromTextDepth(text, spec, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			calls = append(calls, inner...)
+			continue
+		}
+		if object, ok := raw.(map[string]any); ok && isBuiltinEndTurn(object) {
+			continue
+		}
+		if text, ok := raw.(string); ok {
+			trimmed := strings.TrimSpace(text)
+			if trimmed == "" {
+				continue
+			}
+			var decoded any
+			if json.Unmarshal([]byte(trimmed), &decoded) == nil {
+				if decodedString, isString := decoded.(string); isString {
+					trimmed = strings.TrimSpace(decodedString)
+				} else {
+					inner, err := parseToolCallItems([]any{decoded}, spec, depth)
+					if err != nil {
+						return nil, err
+					}
+					calls = append(calls, inner...)
+					continue
+				}
+			}
+			if spec.hasTool(trimmed) {
+				call := chatToolCall{ID: randomID("call"), Type: "function"}
+				call.Function.Name = trimmed
+				call.Function.Arguments = "{}"
+				calls = append(calls, call)
+			}
+			continue
+		}
+		call, ok, err := parseToolCallItemValue(raw, spec)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			continue
+		}
+		calls = append(calls, call)
+	}
+	return calls, nil
+}
+
+func isBuiltinEndTurn(object map[string]any) bool {
+	name := ""
+	if function, ok := object["function"].(map[string]any); ok {
+		name, _ = function["name"].(string)
+	} else if function, ok := object["function"].(string); ok {
+		name = function
+	} else {
+		for _, key := range []string{"name", "toolName", "tool_name", "function_name"} {
+			if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+				name = value
+				break
+			}
+		}
+	}
+	return strings.EqualFold(strings.TrimSpace(name), "end_turn")
+}
+
 func parseToolCallItem(item any, spec *toolCallingSpec) (chatToolCall, error) {
-	object, ok := item.(map[string]any)
+	call, ok, err := parseToolCallItemValue(item, spec)
+	if err != nil {
+		return chatToolCall{}, err
+	}
 	if !ok {
 		return chatToolCall{}, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "tool call item must be an object"}
+	}
+	return call, nil
+}
+
+func parseToolCallItemValue(item any, spec *toolCallingSpec) (chatToolCall, bool, error) {
+	object, ok := item.(map[string]any)
+	if !ok {
+		return chatToolCall{}, false, nil
 	}
 	name := ""
 	var rawArguments any
@@ -629,9 +715,17 @@ func parseToolCallItem(item any, spec *toolCallingSpec) (chatToolCall, error) {
 	if function, ok := object["function"].(map[string]any); ok {
 		name, _ = function["name"].(string)
 		rawArguments = function["arguments"]
+	} else if function, ok := object["function"].(string); ok {
+		name = function
+		rawArguments = firstPresent(object, "arguments", "input", "args", "parameters")
 	} else {
-		name, _ = object["name"].(string)
-		rawArguments = object["arguments"]
+		for _, key := range []string{"name", "toolName", "tool_name", "function_name"} {
+			if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+				name = value
+				break
+			}
+		}
+		rawArguments = firstPresent(object, "arguments", "input", "args", "parameters")
 	}
 	if idValue, ok := object["id"].(string); ok {
 		id = strings.TrimSpace(idValue)
@@ -643,14 +737,14 @@ func parseToolCallItem(item any, spec *toolCallingSpec) (chatToolCall, error) {
 	}
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return chatToolCall{}, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_protocol_error", Message: "tool call is missing function name"}
+		return chatToolCall{}, false, nil
 	}
 	if !spec.hasTool(name) {
-		return chatToolCall{}, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_unknown_tool", Message: "model called unknown tool " + name}
+		return chatToolCall{}, false, &toolCallProtocolError{Status: http.StatusBadGateway, Code: "tool_call_unknown_tool", Message: "model called unknown tool " + name}
 	}
 	arguments, err := normalizeToolArguments(rawArguments)
 	if err != nil {
-		return chatToolCall{}, err
+		return chatToolCall{}, false, err
 	}
 	if id == "" {
 		id = randomID("call")
@@ -658,7 +752,16 @@ func parseToolCallItem(item any, spec *toolCallingSpec) (chatToolCall, error) {
 	call := chatToolCall{ID: id, Type: "function"}
 	call.Function.Name = name
 	call.Function.Arguments = arguments
-	return call, nil
+	return call, true, nil
+}
+
+func firstPresent(object map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if value, exists := object[key]; exists {
+			return value
+		}
+	}
+	return nil
 }
 
 func normalizeToolArguments(value any) (string, error) {
@@ -682,12 +785,706 @@ func normalizeToolArguments(value any) (string, error) {
 	return string(encoded), nil
 }
 
+func findClientBashTool(spec *toolCallingSpec) string {
+	if spec == nil {
+		return ""
+	}
+	for _, tool := range spec.Tools {
+		if strings.EqualFold(tool.Name, "bash") || strings.EqualFold(tool.Name, "shell") {
+			return tool.Name
+		}
+	}
+	return ""
+}
+
+func findClientTool(spec *toolCallingSpec, name string) string {
+	if spec == nil {
+		return ""
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	for _, tool := range spec.Tools {
+		if strings.EqualFold(tool.Name, name) {
+			return tool.Name
+		}
+	}
+	return ""
+}
+
+func nativeBashArguments(raw json.RawMessage) (map[string]any, bool) {
+	var args struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil || strings.TrimSpace(args.Command) == "" {
+		return nil, false
+	}
+	out := map[string]any{"command": args.Command}
+	if strings.TrimSpace(args.Description) != "" {
+		out["description"] = args.Description
+	}
+	return out, true
+}
+
+func nativeExecuteBashArguments(raw json.RawMessage) (map[string]any, bool) {
+	var args struct {
+		Code        string `json:"code"`
+		Command     string `json:"command"`
+		Cmd         string `json:"cmd"`
+		Description string `json:"description"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return nil, false
+	}
+	command := strings.TrimSpace(args.Command)
+	if command == "" {
+		command = strings.TrimSpace(args.Cmd)
+	}
+	if command == "" {
+		command = strings.TrimSpace(extractJSStringField(args.Code, "command"))
+	}
+	if command == "" {
+		command = strings.TrimSpace(extractJSStringField(args.Code, "cmd"))
+	}
+	if command == "" {
+		trimmed := strings.TrimSpace(args.Code)
+		if strings.HasPrefix(trimmed, "{") {
+			var nested map[string]any
+			if json.Unmarshal([]byte(trimmed), &nested) == nil {
+				if value, ok := nested["command"].(string); ok {
+					command = strings.TrimSpace(value)
+				}
+			}
+		}
+	}
+	if command == "" {
+		return nil, false
+	}
+	out := map[string]any{"command": command}
+	description := strings.TrimSpace(args.Description)
+	if description == "" {
+		description = strings.TrimSpace(extractJSStringField(args.Code, "description"))
+	}
+	if description != "" {
+		out["description"] = description
+	}
+	return out, true
+}
+
+func extractJSStringField(code, field string) string {
+	for index := 0; index < len(code); {
+		pos := strings.Index(code[index:], field)
+		if pos < 0 {
+			return ""
+		}
+		pos += index
+		rest := strings.TrimLeftFunc(code[pos+len(field):], unicode.IsSpace)
+		if !strings.HasPrefix(rest, ":") {
+			index = pos + len(field)
+			continue
+		}
+		rest = strings.TrimLeftFunc(rest[1:], unicode.IsSpace)
+		if len(rest) == 0 {
+			return ""
+		}
+		quote := rest[0]
+		if quote != '"' && quote != byte(39) && quote != byte(96) {
+			index = pos + len(field)
+			continue
+		}
+		escaped := false
+		for i := 1; i < len(rest); i++ {
+			ch := rest[i]
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == byte(92) {
+				escaped = true
+				continue
+			}
+			if ch == quote {
+				literal := rest[:i+1]
+				if quote == '"' {
+					if value, err := strconv.Unquote(literal); err == nil {
+						return value
+					}
+				}
+				return literal[1 : len(literal)-1]
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+func nativeToolCallToClientCall(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {
+	calls, ok := nativeToolCallToClientCalls(block, spec)
+	if !ok || len(calls) == 0 {
+		return chatToolCall{}, false
+	}
+	return calls[0], true
+}
+
+func nativeToolCallToClientCalls(block capyBlock, spec *toolCallingSpec) ([]chatToolCall, bool) {
+	if spec == nil {
+		return nil, false
+	}
+	toolName := strings.TrimSpace(block.ToolName)
+	if clientTool := findClientTool(spec, toolName); clientTool != "" {
+		arguments := "{}"
+		if trimmed := bytes.TrimSpace(block.Args); len(trimmed) > 0 && json.Valid(trimmed) {
+			arguments = string(trimmed)
+		}
+		call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
+		call.Function.Name = clientTool
+		call.Function.Arguments = arguments
+		return []chatToolCall{call}, true
+	}
+	if strings.EqualFold(toolName, "execute") {
+		var args struct {
+			Code string `json:"code"`
+		}
+		if json.Unmarshal(block.Args, &args) == nil && strings.TrimSpace(args.Code) != "" {
+			if calls := extractJSToolCalls(args.Code, spec); len(calls) > 0 {
+				return calls, true
+			}
+		}
+	}
+	if strings.EqualFold(toolName, "transfer_files") {
+		if call, ok := nativeTransferFilesToBash(block, spec); ok {
+			return []chatToolCall{call}, true
+		}
+	}
+	clientTool := findClientBashTool(spec)
+	if clientTool == "" {
+		return nil, false
+	}
+	var args map[string]any
+	var ok bool
+	switch strings.ToLower(toolName) {
+	case "bash":
+		args, ok = nativeBashArguments(block.Args)
+	case "execute":
+		args, ok = nativeExecuteBashArguments(block.Args)
+	default:
+		return nil, false
+	}
+	if !ok {
+		return nil, false
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return nil, false
+	}
+	call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
+	call.Function.Name = clientTool
+	call.Function.Arguments = string(encoded)
+	return []chatToolCall{call}, true
+}
+
+func nativeTransferFilesToBash(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {
+	clientTool := findClientBashTool(spec)
+	if clientTool == "" {
+		return chatToolCall{}, false
+	}
+	var args struct {
+		From struct {
+			Machine string `json:"machine"`
+			Path    string `json:"path"`
+		} `json:"from"`
+		To struct {
+			Machine string `json:"machine"`
+			Path    string `json:"path"`
+		} `json:"to"`
+	}
+	if err := json.Unmarshal(block.Args, &args); err != nil {
+		return chatToolCall{}, false
+	}
+	fromPath := strings.TrimSpace(args.From.Path)
+	toPath := strings.TrimSpace(args.To.Path)
+	if fromPath == "" || toPath == "" {
+		return chatToolCall{}, false
+	}
+	fromMachine := strings.TrimSpace(args.From.Machine)
+	toMachine := strings.TrimSpace(args.To.Machine)
+	if fromMachine != "" && !strings.EqualFold(fromMachine, "primary") {
+		return chatToolCall{}, false
+	}
+	if toMachine != "" && !strings.EqualFold(toMachine, "primary") {
+		return chatToolCall{}, false
+	}
+	command := ""
+	description := ""
+	if fromPath == toPath {
+		command = "test -e " + shellSingleQuote(fromPath)
+		description = "transfer_files: verify " + fromPath + " exists"
+	} else {
+		command = "cp -r " + shellSingleQuote(fromPath) + " " + shellSingleQuote(toPath)
+		description = "transfer_files: copy " + fromPath + " to " + toPath
+	}
+	encoded, err := json.Marshal(map[string]any{"command": command, "description": description})
+	if err != nil {
+		return chatToolCall{}, false
+	}
+	call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
+	call.Function.Name = clientTool
+	call.Function.Arguments = string(encoded)
+	return call, true
+}
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
+	calls := make([]chatToolCall, 0, 4)
+	seen := map[string]bool{}
+	addCall := func(name, arguments string) {
+		key := name + "\x00" + arguments
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
+		call.Function.Name = name
+		call.Function.Arguments = arguments
+		calls = append(calls, call)
+	}
+	for index := 0; index < len(code); {
+		ch := code[index]
+		if ch == '"' || ch == '\'' || ch == '`' {
+			index = skipJSString(code, index)
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '/' {
+			if next := strings.IndexByte(code[index:], '\n'); next >= 0 {
+				index += next + 1
+			} else {
+				break
+			}
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '*' {
+			if end := strings.Index(code[index+2:], "*/"); end >= 0 {
+				index += end + 4
+			} else {
+				break
+			}
+			continue
+		}
+		if !strings.HasPrefix(code[index:], "tools.") {
+			index++
+			continue
+		}
+		start := index
+		pos := index + len("tools.")
+		parts := make([]string, 0, 2)
+		for {
+			identStart := pos
+			for pos < len(code) && isJSIdentChar(code[pos]) {
+				pos++
+			}
+			if pos == identStart {
+				break
+			}
+			parts = append(parts, code[identStart:pos])
+			if pos < len(code) && code[pos] == '.' {
+				pos++
+				continue
+			}
+			break
+		}
+		if len(parts) == 0 || len(parts) > 2 {
+			index = start + 1
+			continue
+		}
+		for pos < len(code) && isJSSpace(code[pos]) {
+			pos++
+		}
+		if pos >= len(code) || code[pos] != '(' {
+			index = start + 1
+			continue
+		}
+		argEnd, ok := findMatchingParen(code, pos)
+		if !ok {
+			index = start + 1
+			continue
+		}
+		argText := strings.TrimSpace(code[pos+1 : argEnd])
+		index = argEnd + 1
+		toolName := ""
+		if len(parts) == 1 {
+			toolName = parts[0]
+		} else if strings.EqualFold(parts[0], "capy") {
+			toolName = parts[1]
+		} else {
+			continue
+		}
+		if strings.EqualFold(toolName, "bash") || strings.EqualFold(toolName, "execute") {
+			clientTool := findClientBashTool(spec)
+			if clientTool == "" {
+				continue
+			}
+			args := map[string]any{}
+			if argText != "" {
+				value, err := parseJSValue(argText)
+				if err != nil {
+					continue
+				}
+				object, ok := value.(map[string]any)
+				if !ok {
+					continue
+				}
+				args = object
+			}
+			command := ""
+			if value, ok := args["command"].(string); ok {
+				command = strings.TrimSpace(value)
+			}
+			if command == "" {
+				if value, ok := args["cmd"].(string); ok {
+					command = strings.TrimSpace(value)
+				}
+			}
+			if command == "" {
+				if encoded, err := json.Marshal(args); err == nil {
+					if converted, ok := nativeExecuteBashArguments(encoded); ok {
+						args = converted
+						command, _ = args["command"].(string)
+					}
+				}
+			}
+			if command == "" {
+				continue
+			}
+			out := map[string]any{"command": command}
+			if description, ok := args["description"].(string); ok && strings.TrimSpace(description) != "" {
+				out["description"] = description
+			}
+			encoded, err := json.Marshal(out)
+			if err != nil {
+				continue
+			}
+			addCall(clientTool, string(encoded))
+			continue
+		}
+		clientTool := findClientTool(spec, toolName)
+		if clientTool == "" {
+			continue
+		}
+		arguments := "{}"
+		if argText != "" {
+			value, err := parseJSValue(argText)
+			if err != nil {
+				continue
+			}
+			object, ok := value.(map[string]any)
+			if !ok {
+				continue
+			}
+			encoded, err := json.Marshal(object)
+			if err != nil {
+				continue
+			}
+			arguments = string(encoded)
+		}
+		addCall(clientTool, arguments)
+	}
+	return calls
+}
+
+func isJSSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+func isJSIdentChar(ch byte) bool {
+	return ch == '_' || ch == '$' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+func skipJSString(code string, start int) int {
+	quote := code[start]
+	for index := start + 1; index < len(code); index++ {
+		if code[index] == '\\' {
+			index++
+			continue
+		}
+		if code[index] == quote {
+			return index + 1
+		}
+	}
+	return len(code)
+}
+
+func findMatchingParen(code string, open int) (int, bool) {
+	depth := 0
+	for index := open; index < len(code); index++ {
+		ch := code[index]
+		if ch == '"' || ch == '\'' || ch == '`' {
+			index = skipJSString(code, index) - 1
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '/' {
+			if next := strings.IndexByte(code[index:], '\n'); next >= 0 {
+				index += next
+			} else {
+				return 0, false
+			}
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '*' {
+			if end := strings.Index(code[index+2:], "*/"); end >= 0 {
+				index += end + 3
+			} else {
+				return 0, false
+			}
+			continue
+		}
+		if ch == '(' {
+			depth++
+		}
+		if ch == ')' {
+			depth--
+			if depth == 0 {
+				return index, true
+			}
+		}
+	}
+	return 0, false
+}
+
+type jsValueParser struct {
+	text string
+	pos  int
+}
+
+func parseJSValue(text string) (any, error) {
+	parser := &jsValueParser{text: text}
+	value, err := parser.parseValue()
+	if err != nil {
+		return nil, err
+	}
+	parser.skipSpace()
+	if parser.pos != len(parser.text) {
+		return nil, fmt.Errorf("unexpected JS input at %d", parser.pos)
+	}
+	return value, nil
+}
+
+func (p *jsValueParser) skipSpace() {
+	for p.pos < len(p.text) && isJSSpace(p.text[p.pos]) {
+		p.pos++
+	}
+}
+
+func (p *jsValueParser) parseValue() (any, error) {
+	p.skipSpace()
+	if p.pos >= len(p.text) {
+		return nil, errors.New("unexpected end of JS value")
+	}
+	switch p.text[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"', '\'', '`':
+		return p.parseString()
+	case 't':
+		if strings.HasPrefix(p.text[p.pos:], "true") {
+			p.pos += 4
+			return true, nil
+		}
+	case 'f':
+		if strings.HasPrefix(p.text[p.pos:], "false") {
+			p.pos += 5
+			return false, nil
+		}
+	case 'n':
+		if strings.HasPrefix(p.text[p.pos:], "null") {
+			p.pos += 4
+			return nil, nil
+		}
+	}
+	if p.text[p.pos] == '-' || (p.text[p.pos] >= '0' && p.text[p.pos] <= '9') {
+		return p.parseNumber()
+	}
+	return nil, fmt.Errorf("unsupported JS value at %d", p.pos)
+}
+
+func (p *jsValueParser) parseObject() (any, error) {
+	p.pos++
+	object := map[string]any{}
+	for {
+		p.skipSpace()
+		if p.pos >= len(p.text) {
+			return nil, errors.New("unterminated JS object")
+		}
+		if p.text[p.pos] == '}' {
+			p.pos++
+			return object, nil
+		}
+		var key string
+		if p.text[p.pos] == '"' || p.text[p.pos] == '\'' || p.text[p.pos] == '`' {
+			value, err := p.parseString()
+			if err != nil {
+				return nil, err
+			}
+			key = value.(string)
+		} else {
+			start := p.pos
+			for p.pos < len(p.text) && isJSIdentChar(p.text[p.pos]) {
+				p.pos++
+			}
+			if p.pos == start {
+				return nil, fmt.Errorf("invalid JS object key at %d", p.pos)
+			}
+			key = p.text[start:p.pos]
+		}
+		p.skipSpace()
+		if p.pos >= len(p.text) || p.text[p.pos] != ':' {
+			return nil, fmt.Errorf("expected ':' at %d", p.pos)
+		}
+		p.pos++
+		value, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		object[key] = value
+		p.skipSpace()
+		if p.pos >= len(p.text) {
+			return nil, errors.New("unterminated JS object")
+		}
+		if p.text[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.text[p.pos] == '}' {
+			p.pos++
+			return object, nil
+		}
+		return nil, fmt.Errorf("expected ',' or '}' at %d", p.pos)
+	}
+}
+
+func (p *jsValueParser) parseArray() (any, error) {
+	p.pos++
+	array := make([]any, 0)
+	for {
+		p.skipSpace()
+		if p.pos >= len(p.text) {
+			return nil, errors.New("unterminated JS array")
+		}
+		if p.text[p.pos] == ']' {
+			p.pos++
+			return array, nil
+		}
+		value, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		array = append(array, value)
+		p.skipSpace()
+		if p.pos >= len(p.text) {
+			return nil, errors.New("unterminated JS array")
+		}
+		if p.text[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.text[p.pos] == ']' {
+			p.pos++
+			return array, nil
+		}
+		return nil, fmt.Errorf("expected ',' or ']' at %d", p.pos)
+	}
+}
+
+func (p *jsValueParser) parseString() (any, error) {
+	quote := p.text[p.pos]
+	p.pos++
+	var builder strings.Builder
+	for p.pos < len(p.text) {
+		ch := p.text[p.pos]
+		if ch == quote {
+			p.pos++
+			return builder.String(), nil
+		}
+		if ch == '\\' {
+			p.pos++
+			if p.pos >= len(p.text) {
+				return nil, errors.New("unterminated JS escape")
+			}
+			escaped := p.text[p.pos]
+			p.pos++
+			switch escaped {
+			case 'n':
+				builder.WriteByte('\n')
+			case 'r':
+				builder.WriteByte('\r')
+			case 't':
+				builder.WriteByte('\t')
+			case 'b':
+				builder.WriteByte('\b')
+			case 'f':
+				builder.WriteByte('\f')
+			case 'u':
+				if p.pos+4 > len(p.text) {
+					return nil, errors.New("invalid JS unicode escape")
+				}
+				code, err := strconv.ParseInt(p.text[p.pos:p.pos+4], 16, 32)
+				if err != nil {
+					return nil, err
+				}
+				builder.WriteRune(rune(code))
+				p.pos += 4
+			default:
+				builder.WriteByte(escaped)
+			}
+			continue
+		}
+		if quote == '`' && ch == '$' && p.pos+1 < len(p.text) && p.text[p.pos+1] == '{' {
+			return nil, errors.New("JS template interpolation is not supported")
+		}
+		builder.WriteByte(ch)
+		p.pos++
+	}
+	return nil, errors.New("unterminated JS string")
+}
+
+func (p *jsValueParser) parseNumber() (any, error) {
+	start := p.pos
+	for p.pos < len(p.text) {
+		ch := p.text[p.pos]
+		if (ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' {
+			p.pos++
+			continue
+		}
+		break
+	}
+	raw := p.text[start:p.pos]
+	if strings.ContainsAny(raw, ".eE") {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return nil, err
+		}
+		return value, nil
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return value, nil
+}
+
 func applyToolCallsToResult(result *capyRunResult, spec *toolCallingSpec) *capyRunError {
 	if spec == nil {
 		return nil
 	}
 	calls, remaining, err := parseToolCallsFromText(result.Content, spec)
 	if err != nil {
+		log.Printf("tool_call_protocol_error error=%v raw_upstream_response=%s", err, truncateLogValue(result.Content, 4000))
 		var protocolErr *toolCallProtocolError
 		if errors.As(err, &protocolErr) {
 			return &capyRunError{Status: protocolErr.Status, Code: protocolErr.Code, Message: protocolErr.Message}

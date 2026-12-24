@@ -42,6 +42,8 @@ type ModelRoute struct {
 
 type ModelRouter struct {
 	store    *Store
+	health   *AccountHealthTracker
+	limiter  *RequestLimiter
 	mu       sync.Mutex
 	next     map[string]int
 	bindings map[routeBindingKey]string
@@ -59,6 +61,14 @@ type modelCandidate struct {
 
 func NewModelRouter(store *Store) *ModelRouter {
 	return &ModelRouter{store: store, next: map[string]int{}, bindings: map[routeBindingKey]string{}}
+}
+
+func (r *ModelRouter) SetHealthTracker(health *AccountHealthTracker) {
+	r.health = health
+}
+
+func (r *ModelRouter) SetLimiter(limiter *RequestLimiter) {
+	r.limiter = limiter
 }
 
 func (r *ModelRouter) Catalog() []ModelView {
@@ -196,6 +206,9 @@ func (r *ModelRouter) candidateAccounts(selected *ModelView, requireOnlineDevice
 		if accountView.CooldownUntil != nil && accountView.CooldownUntil.After(time.Now()) {
 			continue
 		}
+		if r.health != nil && !r.health.Allow(accountView.ID) {
+			continue
+		}
 		if requireOnlineDevice && !accountHasConnectedDevice(accountView) {
 			continue
 		}
@@ -240,7 +253,21 @@ func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey
 		return nil, errors.New("no active account is available for this model")
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
-		return candidates[i].account.ConsecutiveErr < candidates[j].account.ConsecutiveErr
+		ci, si, li, ai := r.candidateMetrics(candidates[i])
+		cj, sj, lj, aj := r.candidateMetrics(candidates[j])
+		if ci != cj {
+			return ci < cj
+		}
+		if si != sj {
+			return si > sj
+		}
+		if li != lj {
+			return li < lj
+		}
+		if ai != aj {
+			return ai < aj
+		}
+		return false
 	})
 	strategy = normalizeRouteStrategy(strategy)
 	index := 0
@@ -276,7 +303,7 @@ func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey
 			_ = r.store.SetAPIKeyRouteBinding(key.ID, selected.Upstream, candidates[index].account.ID)
 		}
 	} else {
-		index = randomCandidateIndex(len(candidates))
+		index = r.pickCandidateIndex(candidates, selected.Upstream)
 	}
 	order := make([]int, 0, len(candidates))
 	order = append(order, index)
@@ -295,6 +322,54 @@ func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey
 		})
 	}
 	return routes, nil
+}
+
+func (r *ModelRouter) candidateMetrics(candidate modelCandidate) (consecutive int, successRate float64, loadRatio float64, avgLatency float64) {
+	consecutive = candidate.account.ConsecutiveErr
+	successRate = 1
+	if r.health != nil {
+		snapshot := r.health.AccountSnapshot(candidate.account.ID)
+		if snapshot.ConsecutiveFailures > consecutive {
+			consecutive = snapshot.ConsecutiveFailures
+		}
+		if snapshot.Success > 0 || snapshot.Failure > 0 {
+			successRate = snapshot.SuccessRate
+		}
+		avgLatency = snapshot.AvgLatencyMS
+	}
+	active, limit := 0, maxConcurrentPerAccount
+	if r.limiter != nil {
+		active = r.limiter.AccountActive(candidate.account.ID)
+		limit = r.limiter.AccountLimit(candidate.account.ID)
+	}
+	if limit <= 0 {
+		limit = 1
+	}
+	loadRatio = float64(active) / float64(limit)
+	return
+}
+
+func (r *ModelRouter) pickCandidateIndex(candidates []modelCandidate, upstream string) int {
+	if len(candidates) <= 1 {
+		return 0
+	}
+	bestConsecutive, bestSuccess, bestLoad, bestLatency := r.candidateMetrics(candidates[0])
+	end := 1
+	for end < len(candidates) {
+		consecutive, success, load, latency := r.candidateMetrics(candidates[end])
+		if consecutive != bestConsecutive || success != bestSuccess || load != bestLoad || latency != bestLatency {
+			break
+		}
+		end++
+	}
+	if end <= 1 {
+		return 0
+	}
+	r.mu.Lock()
+	offset := r.next[upstream]
+	r.next[upstream] = offset + 1
+	r.mu.Unlock()
+	return offset % end
 }
 
 func (r *ModelRouter) RememberAPIKeyRoute(keyID, model, accountID string) {

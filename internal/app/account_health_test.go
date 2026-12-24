@@ -1,0 +1,441 @@
+package app
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func withAccountHealthVars(t *testing.T, defaultLimit, minLimit, maxLimit int, dynamic bool, threshold, recovery int, cooldownBase, cooldownMax time.Duration) {
+	t.Helper()
+	oldDefault := accountDefaultConcurrency
+	oldMin := accountMinConcurrency
+	oldMax := accountMaxConcurrency
+	oldDynamic := accountDynamicConcurrency
+	oldThreshold := accountFailureThreshold
+	oldRecovery := accountRecoverySuccesses
+	oldBase := accountCooldownBase
+	oldMaxCooldown := accountCooldownMax
+	accountDefaultConcurrency = defaultLimit
+	accountMinConcurrency = minLimit
+	accountMaxConcurrency = maxLimit
+	accountDynamicConcurrency = dynamic
+	accountFailureThreshold = threshold
+	accountRecoverySuccesses = recovery
+	accountCooldownBase = cooldownBase
+	accountCooldownMax = cooldownMax
+	t.Cleanup(func() {
+		accountDefaultConcurrency = oldDefault
+		accountMinConcurrency = oldMin
+		accountMaxConcurrency = oldMax
+		accountDynamicConcurrency = oldDynamic
+		accountFailureThreshold = oldThreshold
+		accountRecoverySuccesses = oldRecovery
+		accountCooldownBase = oldBase
+		accountCooldownMax = oldMaxCooldown
+	})
+}
+
+func TestAccountHealthCooldownAndRecovery(t *testing.T) {
+	withAccountHealthVars(t, 3, 1, 4, true, 2, 2, 40*time.Millisecond, 200*time.Millisecond)
+	tracker := NewAccountHealthTracker()
+	update := tracker.RecordFailure("acc_1", "upstream_timeout", 0, 1000)
+	if update.Limit != 2 || update.NewlyCooling {
+		t.Fatalf("first failure update = %+v, want limit 2 and no cooldown", update)
+	}
+	update = tracker.RecordFailure("acc_1", "upstream_timeout", 0, 1000)
+	if update.Limit != 1 || !update.NewlyCooling || update.CooldownUntil == nil {
+		t.Fatalf("second failure update = %+v, want limit 1 and cooldown", update)
+	}
+	if tracker.Allow("acc_1") {
+		t.Fatal("cooling account should not be allowed")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if !tracker.Allow("acc_1") {
+		t.Fatal("account should be allowed after cooldown expires")
+	}
+	update = tracker.RecordSuccess("acc_1", 100, 1000)
+	if update.Limit != 1 {
+		t.Fatalf("first success limit = %d, want 1", update.Limit)
+	}
+	update = tracker.RecordSuccess("acc_1", 100, 1000)
+	if update.Limit != 2 {
+		t.Fatalf("second success limit = %d, want 2", update.Limit)
+	}
+	snapshot := tracker.AccountSnapshot("acc_1")
+	if snapshot.Success != 2 || snapshot.Failure != 2 || snapshot.Timeout != 2 || snapshot.ConsecutiveFailures != 0 {
+		t.Fatalf("unexpected health snapshot: %+v", snapshot)
+	}
+	if snapshot.SuccessRate != 0.5 {
+		t.Fatalf("success rate = %v, want 0.5", snapshot.SuccessRate)
+	}
+}
+
+func TestLimiterDynamicAccountLimitAndAcquireAny(t *testing.T) {
+	withAccountHealthVars(t, 1, 1, 2, true, 2, 2, time.Minute, time.Minute)
+	oldMaxGlobal, oldMaxPer, oldQueue := maxConcurrentRequests, maxConcurrentPerAccount, queueTimeout
+	maxConcurrentRequests, maxConcurrentPerAccount, queueTimeout = 10, 2, 100*time.Millisecond
+	t.Cleanup(func() {
+		maxConcurrentRequests, maxConcurrentPerAccount, queueTimeout = oldMaxGlobal, oldMaxPer, oldQueue
+	})
+	health := NewAccountHealthTracker()
+	limiter := NewRequestLimiter()
+	limiter.SetHealthTracker(health)
+	release, ok := limiter.TryAcquire("acc_1")
+	if !ok {
+		t.Fatal("first acquire should succeed")
+	}
+	if _, ok := limiter.TryAcquire("acc_1"); ok {
+		t.Fatal("second acquire should fail while dynamic limit is 1")
+	}
+	accountID, releaseAny, err := limiter.AcquireAny(context.Background(), "req_any", []string{"acc_1", "acc_2"})
+	if err != nil || accountID != "acc_2" {
+		t.Fatalf("AcquireAny = %q, %v; want acc_2", accountID, err)
+	}
+	releaseAny()
+	release()
+	health.RecordSuccess("acc_1", 10, 100)
+	health.RecordSuccess("acc_1", 10, 100)
+	release, ok = limiter.TryAcquire("acc_1")
+	if !ok {
+		t.Fatal("acquire should succeed after dynamic limit increased to 2")
+	}
+	release()
+	health.RecordFailure("acc_1", "upstream_timeout", 0, 100)
+	health.RecordFailure("acc_1", "upstream_timeout", 0, 100)
+	if _, _, err := limiter.AcquireAny(context.Background(), "req_cool", []string{"acc_1"}); err != errAccountUnavailable {
+		t.Fatalf("AcquireAny cooling account error = %v, want errAccountUnavailable", err)
+	}
+	snapshot := limiter.Snapshot()
+	if snapshot.PerAccountLimit["acc_1"] != 1 {
+		t.Fatalf("per-account limit = %d, want 1", snapshot.PerAccountLimit["acc_1"])
+	}
+	if snapshot.Health["acc_1"].Timeout != 2 {
+		t.Fatalf("health timeout count = %d, want 2", snapshot.Health["acc_1"].Timeout)
+	}
+}
+
+func TestRouterSkipsCoolingAccount(t *testing.T) {
+	withAccountHealthVars(t, 3, 1, 4, true, 2, 2, time.Minute, time.Minute)
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.proxy.Health().RecordFailure(first.ID, "upstream_timeout", 0, 100)
+	env.proxy.Health().RecordFailure(first.ID, "upstream_timeout", 0, 100)
+	routes, err := env.models.ResolveCandidates(testAdsModel, APIKey{ID: "key_router"})
+	if err != nil {
+		t.Fatalf("ResolveCandidates: %v", err)
+	}
+	if len(routes) != 1 || routes[0].Account.ID != second.ID {
+		t.Fatalf("routes = %+v, want only %s", routes, second.ID)
+	}
+}
+
+func TestParseToolCallsSkipsMalformedItems(t *testing.T) {
+	spec := &toolCallingSpec{
+		Tools:             []chatToolDefinition{{Name: "get_weather"}, {Name: "get_time"}},
+		ToolChoice:        "auto",
+		ParallelToolCalls: true,
+		AllowToolCalls:    true,
+	}
+	cases := []struct {
+		name string
+		text string
+		want int
+	}{
+		{"skips null and number", `{"tool_calls":[null,123,"get_weather",{"name":"get_time","arguments":{}}]}`, 2},
+		{"skips unknown string", `{"tool_calls":["not a tool"]}`, 0},
+		{"function string", `{"tool_calls":[{"function":"get_weather","arguments":{"city":"Paris"}}]}`, 1},
+		{"tool_name input", `{"tool_calls":[{"tool_name":"get_weather","input":{"city":"Paris"}}]}`, 1},
+		{"skips end_turn", `{"tool_calls":[{"name":"end_turn","arguments":{}},{"name":"get_weather","arguments":{}}]}`, 1},
+		{"nested array", `{"tool_calls":[[{"name":"get_weather","arguments":{}}]]}`, 1},
+	}
+	for _, tc := range cases {
+		calls, _, err := parseToolCallsFromText(tc.text, spec)
+		if err != nil {
+			t.Fatalf("%s: unexpected error: %v", tc.name, err)
+		}
+		if len(calls) != tc.want {
+			t.Fatalf("%s: calls = %d, want %d", tc.name, len(calls), tc.want)
+		}
+	}
+}
+
+func TestToolHistoryDeduplicatesCallIDs(t *testing.T) {
+	messages := []any{
+		map[string]any{"role": "user", "content": "Weather?"},
+		map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{
+			map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "get_weather", "arguments": `{"city":"Shanghai"}`}},
+			map[string]any{"call_id": "call_1", "type": "function", "function": map[string]any{"name": "get_weather", "arguments": `{"city":"Shanghai"}`}},
+		}},
+		map[string]any{"role": "tool", "tool_call_id": "call_1", "content": `{"temp":22}`},
+		map[string]any{"role": "tool", "call_id": "call_1", "content": `{"temp":22}`},
+	}
+	encoded, err := json.Marshal(messages)
+	if err != nil {
+		t.Fatalf("marshal messages: %v", err)
+	}
+	prompt, err := buildCapyPromptWithTools(encoded, "", "")
+	if err != nil {
+		t.Fatalf("buildCapyPromptWithTools: %v", err)
+	}
+	if strings.Count(prompt, "Assistant tool call [call_1]") != 1 {
+		t.Fatalf("duplicate assistant tool call in prompt:\n%s", prompt)
+	}
+	if strings.Count(prompt, "Tool result [call_1]") != 1 {
+		t.Fatalf("duplicate tool result in prompt:\n%s", prompt)
+	}
+}
+
+func TestResponsesHistoryDeduplicatesCallIDs(t *testing.T) {
+	input := `[
+		{"type":"message","role":"user","content":"Weather?"},
+		{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"},
+		{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":"ok"},
+		{"type":"function_call_output","call_id":"call_1","output":"ok"}
+	]`
+	var items []any
+	if err := json.Unmarshal([]byte(input), &items); err != nil {
+		t.Fatalf("decode input: %v", err)
+	}
+	messages, err := responsesItemsToMessages(items)
+	if err != nil {
+		t.Fatalf("responsesItemsToMessages: %v", err)
+	}
+	if len(messages) != 3 {
+		t.Fatalf("messages = %d, want 3: %#v", len(messages), messages)
+	}
+}
+
+func TestProtocolErrorRetriesNextAccount(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setAssistantTextForUser("user_1", `{"tool_calls":[{"name":"missing_tool","arguments":{}}]}`)
+	env.setAssistantTextForUser("user_2", `{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":"Call weather","tools":[%s],"tool_choice":"auto","stream":true,"store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "get_weather") || !strings.Contains(recorder.Body.String(), "response.completed") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	firstHealth := env.proxy.Health().AccountSnapshot(first.ID)
+	if firstHealth.Failure != 1 || firstHealth.ProtocolError != 1 {
+		t.Fatalf("first account health = %+v, want one protocol failure", firstHealth)
+	}
+	secondHealth := env.proxy.Health().AccountSnapshot(second.ID)
+	if secondHealth.Success != 1 {
+		t.Fatalf("second account health = %+v, want one success", secondHealth)
+	}
+}
+
+func TestNativeToolCallDirectClientTool(t *testing.T) {
+	spec := &toolCallingSpec{
+		Tools: []chatToolDefinition{{Name: "transfer_files"}, {Name: "Bash"}},
+	}
+	block := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"source":"a","destination":"b"}`)}
+	call, ok := nativeToolCallToClientCall(block, spec)
+	if !ok || call.Function.Name != "transfer_files" || !strings.Contains(call.Function.Arguments, `"source":"a"`) {
+		t.Fatalf("direct client tool conversion = %+v, ok=%v", call, ok)
+	}
+	block = capyBlock{ToolName: "execute", Args: json.RawMessage(`{"code":"const r = await tools.capy.bash({ command: \"echo hi\", description: \"test\" }); return r;"}`)}
+	call, ok = nativeToolCallToClientCall(block, spec)
+	if !ok || call.Function.Name != "Bash" || !strings.Contains(call.Function.Arguments, `"command":"echo hi"`) {
+		t.Fatalf("execute conversion = %+v, ok=%v", call, ok)
+	}
+}
+
+func TestBuiltinToolErrorNotHealthFailure(t *testing.T) {
+	if isAccountHealthFailureCode("model_called_builtin_tool") {
+		t.Fatal("model_called_builtin_tool must not cool down an account")
+	}
+	if !isRetryableRunError(&capyRunError{Code: "model_called_builtin_tool"}) {
+		t.Fatal("model_called_builtin_tool should be retryable")
+	}
+	env := newFakeCapyEnv(t)
+	account := env.importAccountWithCookie("test-cookie")
+	env.proxy.recordAccountFailure(account.ID, "model_called_builtin_tool", 0, 100)
+	env.proxy.recordAccountFailure(account.ID, "model_called_builtin_tool", 0, 100)
+	if !env.proxy.Health().Allow(account.ID) {
+		t.Fatal("built-in tool model error should not put account in cooldown")
+	}
+	snapshot := env.proxy.Health().AccountSnapshot(account.ID)
+	if snapshot.Failure != 0 {
+		t.Fatalf("health failure = %d, want 0", snapshot.Failure)
+	}
+}
+
+func TestNativeExecuteJSCallsConvertToClientTools(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{
+		{Name: "network_access"}, {Name: "traffic_search"}, {Name: "record_coverage"}, {Name: "Bash"},
+	}}
+	code := `const [na, ts] = await Promise.allSettled([
+  tools.network_access({ host: "example.com", reason: "scope check" }),
+  tools.traffic_search({ host: "example.com", limit: 10 }),
+]);
+const r = await tools.record_coverage({ surface: "https://example.com/a.js", risk_area: "secrets_leakage", outcome: "no_issue_found", evidence: "fact 1", });
+const b = await tools.capy.bash({ command: "echo hello", description: "test" });
+return { na, ts, r, b };`
+	block := capyBlock{ToolName: "execute", Args: json.RawMessage(mustStressJSON(map[string]any{"code": code}))}
+	calls, ok := nativeToolCallToClientCalls(block, spec)
+	if !ok || len(calls) != 4 {
+		t.Fatalf("calls = %+v, ok = %v, want 4 converted calls", calls, ok)
+	}
+	wantNames := []string{"network_access", "traffic_search", "record_coverage", "Bash"}
+	for index, call := range calls {
+		if call.Function.Name != wantNames[index] {
+			t.Fatalf("call %d name = %q, want %q", index, call.Function.Name, wantNames[index])
+		}
+	}
+	var coverageArgs map[string]any
+	if err := json.Unmarshal([]byte(calls[2].Function.Arguments), &coverageArgs); err != nil {
+		t.Fatalf("coverage args: %v", err)
+	}
+	if coverageArgs["surface"] != "https://example.com/a.js" || coverageArgs["risk_area"] != "secrets_leakage" {
+		t.Fatalf("coverage args = %+v", coverageArgs)
+	}
+	var bashArgs map[string]any
+	if err := json.Unmarshal([]byte(calls[3].Function.Arguments), &bashArgs); err != nil {
+		t.Fatalf("bash args: %v", err)
+	}
+	if bashArgs["command"] != "echo hello" {
+		t.Fatalf("bash args = %+v", bashArgs)
+	}
+}
+
+func TestNativeTransferFilesConvertsToBash(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{{Name: "Bash"}}}
+	block := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/app/data/tasks/92/i70080/main.dart.js"},"to":{"machine":"primary","path":"/app/data/tasks/92/i70094/main.dart.js"}}`)}
+	calls, ok := nativeToolCallToClientCalls(block, spec)
+	if !ok || len(calls) != 1 || calls[0].Function.Name != "Bash" {
+		t.Fatalf("calls = %+v, ok = %v", calls, ok)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("bash args: %v", err)
+	}
+	command, _ := args["command"].(string)
+	if !strings.Contains(command, "cp -r") || !strings.Contains(command, "/app/data/tasks/92/i70080/main.dart.js") {
+		t.Fatalf("command = %q", command)
+	}
+	same := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/tmp/a"},"to":{"machine":"primary","path":"/tmp/a"}}`)}
+	calls, ok = nativeToolCallToClientCalls(same, spec)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("same-path calls = %+v, ok = %v", calls, ok)
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("same-path args: %v", err)
+	}
+	if command, _ := args["command"].(string); !strings.HasPrefix(command, "test -e ") {
+		t.Fatalf("same-path command = %q", command)
+	}
+}
+
+func TestAccountUsageStatsExcludesClientDisconnects(t *testing.T) {
+	stats := accountUsageStats([]UsageRecord{
+		{AccountID: "acc_1", Status: 200, Outcome: "completed", LatencyMS: 100, FirstTokenLatencyMS: 10},
+		{AccountID: "acc_1", Status: 499, Outcome: "client_disconnected", LatencyMS: 50},
+		{AccountID: "acc_1", Status: 502, Outcome: "upstream_error", Error: "boom", LatencyMS: 200},
+	})
+	entry := stats["acc_1"]
+	if entry.Requests != 3 || entry.Successes != 1 || entry.Failures != 1 || entry.ClientDisconnected != 1 {
+		t.Fatalf("unexpected stats: %+v", entry)
+	}
+	if entry.SuccessRate != 0.5 {
+		t.Fatalf("success rate = %v, want 0.5", entry.SuccessRate)
+	}
+}
+
+func TestDuplicateToolCallSuppressed(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setAssistantText(`{"tool_calls":[{"name":"get_weather","arguments":{"city":"Paris"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Call weather"},{"type":"function_call","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"Paris\"}"},{"type":"function_call_output","call_id":"call_1","output":"{\"temp\":21}"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "The tool result is:") || !strings.Contains(recorder.Body.String(), "21") {
+		t.Fatalf("expected suppressed duplicate with tool result text:\n%s", recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), `"type":"function_call"`) {
+		t.Fatalf("duplicate tool call was not suppressed:\n%s", recorder.Body.String())
+	}
+}
+
+func TestMalformedToolCallItemDoesNotFail(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setAssistantText(`{"tool_calls":[null,123,"get_weather",{"name":"get_weather","arguments":{"city":"Paris"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":"Call weather","tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "get_weather") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestEventsTimeoutAfterOutput(t *testing.T) {
+	oldEvents, oldNoProgress, oldPoll, oldCreate, oldJamStatus := capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout
+	capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout = 40*time.Millisecond, 5*time.Second, 5*time.Millisecond, time.Second, 100*time.Millisecond
+	t.Cleanup(func() {
+		capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout = oldEvents, oldNoProgress, oldPoll, oldCreate, oldJamStatus
+	})
+	env := newStressEnv(t)
+	env.setMode("partial_then_hang")
+	env.setFirstEventDelay(0)
+	env.setEventsHangAfter(1)
+	body := stressResponsesBody(testAdsModel, []map[string]any{}, "hello", true, "auto")
+	started := time.Now()
+	writer := env.request(context.Background(), "/v1/responses", body)
+	elapsed := time.Since(started)
+	if writer.Status() != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", writer.Status(), writer.Body())
+	}
+	if !strings.Contains(writer.Body(), "partial") || !strings.Contains(writer.Body(), "upstream_idle_timeout") {
+		t.Fatalf("expected partial output and upstream_idle_timeout:\n%s", writer.Body())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("events timeout after output took %s, want well under 2s", elapsed)
+	}
+	stats := env.proxy.Stats()
+	if stats.Active != 0 || stats.Queue != 0 || stats.UpstreamIdleTimeout != 1 {
+		t.Fatalf("unexpected stats after events timeout: %+v", stats)
+	}
+}
+
+func TestEventsTimeoutRetriesAndCancels(t *testing.T) {
+	oldEvents, oldNoProgress, oldPoll, oldCreate, oldJamStatus := capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout
+	capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout = 40*time.Millisecond, 5*time.Second, 5*time.Millisecond, time.Second, 100*time.Millisecond
+	t.Cleanup(func() {
+		capyEventsTimeout, capyNoProgressTimeout, capyPollInterval, capyCreateJamTimeout, capyJamStatusTimeout = oldEvents, oldNoProgress, oldPoll, oldCreate, oldJamStatus
+	})
+	env := newStressEnv(t)
+	env.setEventsHang(true)
+	body := stressResponsesBody(testAdsModel, stressTools(1), "hello", true, "auto")
+	started := time.Now()
+	writer := env.request(context.Background(), "/v1/responses", body)
+	elapsed := time.Since(started)
+	if writer.Status() != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", writer.Status(), writer.Body())
+	}
+	if !strings.Contains(writer.Body(), "event: response.failed") || !strings.Contains(writer.Body(), "upstream_timeout") {
+		t.Fatalf("expected upstream_timeout failure event:\n%s", writer.Body())
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("events timeout took %s, want well under 2s", elapsed)
+	}
+	stats := env.proxy.Stats()
+	if stats.Active != 0 || stats.Queue != 0 || stats.UpstreamTimeout != 1 {
+		t.Fatalf("unexpected stats after events timeout: %+v", stats)
+	}
+	env.mu.Lock()
+	interrupts := env.interruptCount
+	env.mu.Unlock()
+	if interrupts == 0 {
+		t.Fatal("events timeout did not cancel upstream jam")
+	}
+}

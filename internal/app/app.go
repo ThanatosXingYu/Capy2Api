@@ -40,6 +40,7 @@ func Run(frontendAssets fs.FS, version string) error {
 		return err
 	}
 	defer store.Close()
+	applyConcurrencyEnv()
 	capy := NewCapyClient(config, store)
 	syncService := NewCapySyncService(capy, store)
 	syncService.Start()

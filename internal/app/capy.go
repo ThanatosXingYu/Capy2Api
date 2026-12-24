@@ -60,6 +60,8 @@ type cachedCapyToken struct {
 	ExpiresAt time.Time
 }
 
+var capyClerkTokenTimeout = 15 * time.Second
+
 type CapyClient struct {
 	config *ConfigManager
 	store  *Store
@@ -392,8 +394,10 @@ func (c *CapyClient) mintClerkToken(ctx context.Context, clientCookie, sessionID
 	var body []byte
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		request, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+		attemptCtx, cancel := context.WithTimeout(ctx, capyClerkTokenTimeout)
+		request, reqErr := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, nil)
 		if reqErr != nil {
+			cancel()
 			return "", time.Time{}, reqErr
 		}
 		c.applyClerkHeaders(request, clientCookie)
@@ -401,6 +405,7 @@ func (c *CapyClient) mintClerkToken(ctx context.Context, clientCookie, sessionID
 		if err == nil {
 			if response.StatusCode >= 500 && attempt < 2 {
 				response.Body.Close()
+				cancel()
 				if !sleepContext(ctx, time.Duration(attempt+1)*250*time.Millisecond) {
 					break
 				}
@@ -408,9 +413,12 @@ func (c *CapyClient) mintClerkToken(ctx context.Context, clientCookie, sessionID
 			}
 			body, err = io.ReadAll(io.LimitReader(response.Body, 2<<20))
 			response.Body.Close()
+			cancel()
 			if err == nil {
 				break
 			}
+		} else {
+			cancel()
 		}
 		if ctx.Err() != nil || attempt == 2 {
 			break
@@ -803,7 +811,9 @@ func (c *CapyClient) CreateJam(ctx context.Context, accountID, orgID, modelID, r
 	var jam CapyJam
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
-		_, _, err = c.doAppJSON(ctx, accountID, http.MethodPost, "/app/orgs/"+url.PathEscape(orgID)+"/jams", payload, &jam)
+		createCtx, cancel := context.WithTimeout(ctx, capyCreateJamTimeout)
+		_, _, err = c.doAppJSON(createCtx, accountID, http.MethodPost, "/app/orgs/"+url.PathEscape(orgID)+"/jams", payload, &jam)
+		cancel()
 		if err == nil || ctx.Err() != nil || !retryableCreateJamError(err) {
 			break
 		}

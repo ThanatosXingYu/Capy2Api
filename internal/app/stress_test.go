@@ -53,6 +53,8 @@ type stressEnv struct {
 	activeJams      int
 	maxActiveJams   int
 	eventsCalls     int
+	eventsHang      bool
+	eventsHangAfter int
 }
 
 func newStressEnv(t *testing.T) *stressEnv {
@@ -272,6 +274,24 @@ func (e *stressEnv) setAssistantText(text string) {
 	e.mu.Unlock()
 }
 
+func (e *stressEnv) setEventsHang(hang bool) {
+	e.mu.Lock()
+	e.eventsHang = hang
+	e.mu.Unlock()
+}
+
+func (e *stressEnv) setEventsHangAfter(calls int) {
+	e.mu.Lock()
+	e.eventsHangAfter = calls
+	e.mu.Unlock()
+}
+
+func (e *stressEnv) setFirstEventDelay(delay time.Duration) {
+	e.mu.Lock()
+	e.firstEventDelay = delay
+	e.mu.Unlock()
+}
+
 func (e *stressEnv) jamFinishedLocked(jam *stressJam) bool {
 	if jam == nil {
 		return true
@@ -290,10 +310,17 @@ func (e *stressEnv) jamFinishedLocked(jam *stressJam) bool {
 }
 
 func (e *stressEnv) handleEvents(w http.ResponseWriter, r *http.Request, jamID string) {
+	e.mu.Lock()
+	e.eventsCalls++
+	hang := e.eventsHang || (e.eventsHangAfter > 0 && e.eventsCalls > e.eventsHangAfter)
+	e.mu.Unlock()
+	if hang {
+		<-r.Context().Done()
+		return
+	}
 	after := r.URL.Query().Get("after")
 	now := time.Now()
 	e.mu.Lock()
-	e.eventsCalls++
 	jam := e.jams[jamID]
 	if jam == nil {
 		e.mu.Unlock()
@@ -418,6 +445,14 @@ func (e *stressEnv) buildEvents(jamID string, _ map[string]any) []stressEvent {
 		add(firstDelay+chunkDelay, "assistant", stressAssistantPayload([]any{
 			map[string]any{"id": "b2", "type": "tool_use", "toolName": "end_turn", "args": map[string]any{}},
 		}, "tool_use", 0, 0, 0, 0))
+	case "native_bash":
+		add(firstDelay, "assistant", stressAssistantPayload([]any{
+			map[string]any{"id": "b1", "type": "tool_use", "toolName": "bash", "args": map[string]any{"command": "echo hello", "description": "test"}},
+		}, "tool_use", 100, 20, 0, 5))
+	case "native_execute":
+		add(firstDelay, "assistant", stressAssistantPayload([]any{
+			map[string]any{"id": "b1", "type": "tool_use", "toolName": "execute", "args": map[string]any{"code": `const r = await tools.capy.bash({ command: "echo hello", description: "test" }); return r;`}},
+		}, "tool_use", 100, 20, 0, 5))
 	}
 	return events
 }
@@ -850,23 +885,55 @@ func TestStressEToolRoundsPreserveCallIDs(t *testing.T) {
 	}
 
 	// Protocol checks: invalid arguments, unknown tool, then required tool_choice without a tool call.
+	resetHealth := func() {
+		for _, account := range env.store.Accounts() {
+			env.proxy.Health().Reset(account.ID)
+		}
+	}
+	resetHealth()
 	env.setMode("invalid_tool_json")
 	body := stressResponsesBody(testAdsModel, tools, "call the tool", false, "auto")
 	writer := env.request(context.Background(), "/v1/responses", body)
 	if writer.Status() != http.StatusBadGateway || !strings.Contains(writer.Body(), "tool_call_arguments_invalid") {
 		t.Fatalf("invalid arguments status=%d body=%s", writer.Status(), writer.Body())
 	}
+	resetHealth()
 	env.setMode("unknown_tool")
 	writer = env.request(context.Background(), "/v1/responses", body)
 	if writer.Status() != http.StatusBadGateway || !strings.Contains(writer.Body(), "tool_call_unknown_tool") {
 		t.Fatalf("unknown tool status=%d body=%s", writer.Status(), writer.Body())
 	}
+	resetHealth()
 	env.setMode("text_only")
 	env.setAssistantText("I cannot call tools.")
 	body = stressResponsesBody(testAdsModel, tools, "call the tool", false, "required")
 	writer = env.request(context.Background(), "/v1/responses", body)
 	if writer.Status() != http.StatusBadRequest || !strings.Contains(writer.Body(), "model_tools_unsupported") {
 		t.Fatalf("required tool_choice status=%d body=%s", writer.Status(), writer.Body())
+	}
+}
+
+func TestNativeToolUseConvertedToClientBash(t *testing.T) {
+	withStressVars(t, 2*time.Second, 10*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond, 10, 3, 2*time.Second)
+	env := newStressEnv(t)
+	tools := []map[string]any{{
+		"type": "function", "name": "Bash", "description": "Run a shell command",
+		"parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"command":     map[string]any{"type": "string"},
+				"description": map[string]any{"type": "string"},
+			},
+			"required": []any{"command"},
+		},
+	}}
+	for _, mode := range []string{"native_bash", "native_execute"} {
+		env.setMode(mode)
+		body := stressResponsesBody(testAdsModel, tools, "run the command", false, "auto")
+		writer := env.request(context.Background(), "/v1/responses", body)
+		if writer.Status() != http.StatusOK || !strings.Contains(writer.Body(), `"name":"Bash"`) || !strings.Contains(writer.Body(), "echo hello") {
+			t.Fatalf("native %s status=%d body=%s", mode, writer.Status(), writer.Body())
+		}
 	}
 }
 
