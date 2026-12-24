@@ -642,6 +642,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			upstreamEndedAt = time.Now()
 			runErr := p.mapCapyError(err)
 			p.recordAccountFailure(route.Account.ID, runErr.Code, 0, float64(time.Since(attemptStarted).Milliseconds()))
+			p.ensureDeviceForError(requestID, route, runErr)
 			if isAccountRotationError(runErr) {
 				p.recordAccountRotationError(route.Account.ID, runErr)
 			}
@@ -670,6 +671,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 				firstByteMS = float64(attemptFirstTokenAt.Sub(attemptStarted).Milliseconds())
 			}
 			p.recordAccountFailure(route.Account.ID, runErr.Code, firstByteMS, float64(time.Since(attemptStarted).Milliseconds()))
+			p.ensureDeviceForError(requestID, route, runErr)
 			if isAccountRotationError(runErr) {
 				p.recordAccountRotationError(route.Account.ID, runErr)
 			}
@@ -2092,6 +2094,15 @@ func isToolResultEcho(content string, results []string) bool {
 		}
 	}
 	return false
+}
+
+func (p *Proxy) ensureDeviceForError(requestID string, route ModelRoute, runErr *capyRunError) {
+	if p.devicePool == nil || runErr == nil || runErr.Code != "device_offline" {
+		return
+	}
+	if p.devicePool.EnsureModelDevice(route.Upstream, false) {
+		log.Printf("device_pool_ensure request_id=%s account=%s model=%s reason=device_offline", requestID, route.Account.ID, route.Upstream)
+	}
 }
 
 func (p *Proxy) cancelJamForRetry(requestID string, route ModelRoute, jamID string, state *requestState) {
