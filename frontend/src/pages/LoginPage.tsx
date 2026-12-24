@@ -121,7 +121,7 @@ export default function LoginPage() {
             ) : null}
             <Button fullWidth color="primary" isLoading={isLoading} radius="sm" size="lg" type="submit">{isLoading ? (isSetup ? '正在设置' : '正在验证') : (isSetup ? '设置密码并进入' : '登录')}</Button>
           </form>
-          <div className="mt-8 flex items-center gap-2 border-t border-zinc-100 pt-6 text-xs text-zinc-400"><Check size={14} className="text-emerald-500" />{isSetup ? '设置后立即进入控制台' : '会话有效期 12 小时'}</div>
+          <div className="mt-8 flex items-center gap-2 border-t border-zinc-100 pt-6 text-xs text-zinc-400"><Check size={14} className="text-emerald-500" />{isSetup ? '设置后立即进入控制台' : '会话有效期 24 小时'}</div>
         </div>
       </section>
     </div>

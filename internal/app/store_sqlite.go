@@ -27,6 +27,10 @@ var sqliteSchema = []string{
 		key TEXT PRIMARY KEY,
 		value TEXT NOT NULL
 	)`,
+	`CREATE TABLE IF NOT EXISTS capy2api_admin_sessions (
+		token TEXT PRIMARY KEY,
+		expires_at TEXT NOT NULL
+	)`,
 	`CREATE TABLE IF NOT EXISTS capy2api_accounts (
 		id TEXT PRIMARY KEY,
 		sort_order INTEGER NOT NULL,
@@ -501,6 +505,46 @@ func (s *Store) saveUsageLocked(record UsageRecord, compact bool) error {
 		return fmt.Errorf("commit SQLite usage update: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) LoadAdminSessions() (map[string]time.Time, error) {
+	rows, err := s.db.Query(`SELECT token, expires_at FROM capy2api_admin_sessions`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	sessions := map[string]time.Time{}
+	for rows.Next() {
+		var token, expires string
+		if err := rows.Scan(&token, &expires); err != nil {
+			return nil, err
+		}
+		parsed, err := time.Parse(time.RFC3339, expires)
+		if err != nil {
+			continue
+		}
+		sessions[token] = parsed
+	}
+	return sessions, rows.Err()
+}
+
+func (s *Store) SaveAdminSession(token string, expiresAt time.Time) error {
+	_, err := s.db.Exec(
+		`INSERT INTO capy2api_admin_sessions(token, expires_at) VALUES (?, ?)
+		 ON CONFLICT(token) DO UPDATE SET expires_at = excluded.expires_at`,
+		token, expiresAt.UTC().Format(time.RFC3339),
+	)
+	return err
+}
+
+func (s *Store) DeleteAdminSession(token string) error {
+	_, err := s.db.Exec(`DELETE FROM capy2api_admin_sessions WHERE token = ?`, token)
+	return err
+}
+
+func (s *Store) PruneAdminSessions(now time.Time) error {
+	_, err := s.db.Exec(`DELETE FROM capy2api_admin_sessions WHERE expires_at <= ?`, now.UTC().Format(time.RFC3339))
+	return err
 }
 
 func (s *Store) Close() error {

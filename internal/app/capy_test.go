@@ -530,6 +530,46 @@ func TestAdminPasswordFirstTimeSetup(t *testing.T) {
 	}
 }
 
+func TestAdminSessionPersistsAcrossRestart(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	auth := NewAdminAuth(env.config, env.store)
+	setupRecorder := httptest.NewRecorder()
+	auth.HandleSetup(setupRecorder, httptest.NewRequest(http.MethodPost, "/api/auth/setup", strings.NewReader(`{"password":"persist-secret-123"}`)))
+	if setupRecorder.Code != http.StatusOK {
+		t.Fatalf("setup status = %d, body = %s", setupRecorder.Code, setupRecorder.Body.String())
+	}
+	cookies := setupRecorder.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].MaxAge != int((24*time.Hour).Seconds()) {
+		t.Fatalf("unexpected session cookie: %+v", cookies)
+	}
+	restarted := NewAdminAuth(env.config, env.store)
+	statusRequest := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
+	for _, cookie := range cookies {
+		statusRequest.AddCookie(cookie)
+	}
+	statusRecorder := httptest.NewRecorder()
+	restarted.HandleStatus(statusRecorder, statusRequest)
+	if !strings.Contains(statusRecorder.Body.String(), `"authenticated":true`) {
+		t.Fatalf("session did not survive restart: %s", statusRecorder.Body.String())
+	}
+	logoutRecorder := httptest.NewRecorder()
+	logoutRequest := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
+	for _, cookie := range cookies {
+		logoutRequest.AddCookie(cookie)
+	}
+	restarted.HandleLogout(logoutRecorder, logoutRequest)
+	afterLogout := NewAdminAuth(env.config, env.store)
+	afterRequest := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
+	for _, cookie := range cookies {
+		afterRequest.AddCookie(cookie)
+	}
+	afterRecorder := httptest.NewRecorder()
+	afterLogout.HandleStatus(afterRecorder, afterRequest)
+	if !strings.Contains(afterRecorder.Body.String(), `"authenticated":false`) {
+		t.Fatalf("logout did not revoke persisted session: %s", afterRecorder.Body.String())
+	}
+}
+
 func TestDeleteBannedAccountsOnly(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	views := make([]AccountView, 0, 4)

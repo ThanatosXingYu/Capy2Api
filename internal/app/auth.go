@@ -24,13 +24,29 @@ type loginAttempt struct {
 
 type AdminAuth struct {
 	config   *ConfigManager
+	store    *Store
 	mu       sync.Mutex
 	sessions map[string]adminSession
 	attempts map[string]loginAttempt
 }
 
-func NewAdminAuth(config *ConfigManager) *AdminAuth {
-	return &AdminAuth{config: config, sessions: map[string]adminSession{}, attempts: map[string]loginAttempt{}}
+func NewAdminAuth(config *ConfigManager, stores ...*Store) *AdminAuth {
+	auth := &AdminAuth{config: config, sessions: map[string]adminSession{}, attempts: map[string]loginAttempt{}}
+	if len(stores) > 0 {
+		auth.store = stores[0]
+	}
+	if auth.store != nil {
+		now := time.Now()
+		if sessions, err := auth.store.LoadAdminSessions(); err == nil {
+			for token, expires := range sessions {
+				if now.Before(expires) {
+					auth.sessions[token] = adminSession{ExpiresAt: expires}
+				}
+			}
+		}
+		_ = auth.store.PruneAdminSessions(now)
+	}
+	return auth
 }
 
 func (a *AdminAuth) passwordConfigured() bool {
@@ -120,15 +136,24 @@ func (a *AdminAuth) issueSession(w http.ResponseWriter, r *http.Request) (time.T
 		return time.Time{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-	expires := time.Now().Add(12 * time.Hour)
+	expires := time.Now().Add(24 * time.Hour)
 	a.mu.Lock()
 	a.pruneLocked(time.Now())
 	a.sessions[token] = adminSession{ExpiresAt: expires}
 	a.mu.Unlock()
+	if a.store != nil {
+		if err := a.store.SaveAdminSession(token, expires); err != nil {
+			a.mu.Lock()
+			delete(a.sessions, token)
+			a.mu.Unlock()
+			return time.Time{}, err
+		}
+		_ = a.store.PruneAdminSessions(time.Now())
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: adminCookieName, Value: token, Path: "/", HttpOnly: true,
 		Secure: requestIsHTTPS(r), SameSite: http.SameSiteStrictMode,
-		Expires: expires, MaxAge: int((12 * time.Hour).Seconds()),
+		Expires: expires, MaxAge: int((24 * time.Hour).Seconds()),
 	})
 	return expires, nil
 }
@@ -138,6 +163,9 @@ func (a *AdminAuth) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		delete(a.sessions, cookie.Value)
 		a.mu.Unlock()
+		if a.store != nil {
+			_ = a.store.DeleteAdminSession(cookie.Value)
+		}
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name: adminCookieName, Value: "", Path: "/", HttpOnly: true,
@@ -166,6 +194,9 @@ func (a *AdminAuth) Authenticated(r *http.Request) bool {
 	session, ok := a.sessions[cookie.Value]
 	if !ok || now.After(session.ExpiresAt) {
 		delete(a.sessions, cookie.Value)
+		if a.store != nil {
+			_ = a.store.DeleteAdminSession(cookie.Value)
+		}
 		return false
 	}
 	return true

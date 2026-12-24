@@ -53,7 +53,7 @@ func Run(frontendAssets fs.FS, version string) error {
 	devicePool.Start()
 	defer devicePool.Close()
 	releaseChecker := NewReleaseChecker(version)
-	adminAuth := NewAdminAuth(config)
+	adminAuth := NewAdminAuth(config, store)
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("GET /api/dashboard", api.HandleDashboard)
