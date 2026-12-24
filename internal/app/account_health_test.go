@@ -350,6 +350,22 @@ func TestAccountUsageStatsExcludesClientDisconnects(t *testing.T) {
 	}
 }
 
+func TestIgnorableBuiltinToolReturnsText(t *testing.T) {
+	env := newStressEnv(t)
+	env.setMode("native_report_feedback")
+	body := stressResponsesBody(testAdsModel, stressTools(1), "hello", true, "auto")
+	writer := env.request(context.Background(), "/v1/responses", body)
+	if writer.Status() != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", writer.Status(), writer.Body())
+	}
+	if !strings.Contains(writer.Body(), "not available through this API") {
+		t.Fatalf("expected ignored built-in tool text:\n%s", writer.Body())
+	}
+	if strings.Contains(writer.Body(), "model_called_builtin_tool") {
+		t.Fatalf("unexpected built-in tool error:\n%s", writer.Body())
+	}
+}
+
 func TestDuplicateToolCallSuppressed(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	env.importAccountWithCookie("test-cookie")

@@ -453,6 +453,10 @@ func (e *stressEnv) buildEvents(jamID string, _ map[string]any) []stressEvent {
 		add(firstDelay, "assistant", stressAssistantPayload([]any{
 			map[string]any{"id": "b1", "type": "tool_use", "toolName": "execute", "args": map[string]any{"code": `const r = await tools.capy.bash({ command: "echo hello", description: "test" }); return r;`}},
 		}, "tool_use", 100, 20, 0, 5))
+	case "native_report_feedback":
+		add(firstDelay, "assistant", stressAssistantPayload([]any{
+			map[string]any{"id": "b1", "type": "tool_use", "toolName": "report_feedback", "args": map[string]any{"title": "x", "body": "x"}},
+		}, "tool_use", 100, 20, 0, 5))
 	}
 	return events
 }

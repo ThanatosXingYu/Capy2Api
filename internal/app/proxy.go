@@ -1133,6 +1133,14 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 								for _, tool := range toolSpec.Tools {
 									clientTools = append(clientTools, tool.Name)
 								}
+								if isIgnorableBuiltinTool(block.ToolName) {
+									log.Printf("native_tool_use_ignored request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
+									result.Content = "Capy built-in tool " + block.ToolName + " is not available through this API; the request was completed without calling it."
+									result.FinishReason = "stop"
+									p.cancelJam(requestID, route, jamID, state)
+									finalSeen = true
+									break blocksLoop
+								}
 								log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
 								p.cancelJam(requestID, route, jamID, state)
 								return result, &capyRunError{Status: http.StatusBadGateway, Code: "model_called_builtin_tool", Message: "model called Capy built-in tool " + block.ToolName + "; only the provided functions are allowed"}
@@ -1517,6 +1525,15 @@ func isAccountRotationError(runErr *capyRunError) bool {
 	}
 	switch runErr.Code {
 	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline":
+		return true
+	default:
+		return false
+	}
+}
+
+func isIgnorableBuiltinTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "report_feedback", "request_decision", "wait":
 		return true
 	default:
 		return false
