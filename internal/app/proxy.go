@@ -1069,6 +1069,7 @@ func buildDuplicateToolRetryInstruction(calls []chatToolCall) string {
 		builder.WriteString(")\n")
 	}
 	builder.WriteString("Do not call the same tool with the same arguments again. Use the existing tool result to continue. Either call a different client function with different arguments, or provide a final summary based on the actual evidence.")
+	builder.WriteString(" If the repeated call was a Capy built-in tool such as transfer_files, it was converted to the client's Bash tool and already executed; do not call it again.")
 	return builder.String()
 }
 
@@ -2039,6 +2040,23 @@ func collectToolResultContents(rawMessages json.RawMessage) []string {
 	return results
 }
 
+func convertedTransferFilesNote(name, arguments string) string {
+	if !strings.EqualFold(strings.TrimSpace(name), "bash") {
+		return ""
+	}
+	var parsed struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal([]byte(arguments), &parsed) != nil {
+		return ""
+	}
+	command := strings.TrimSpace(parsed.Command)
+	if strings.HasPrefix(command, "test -e ") || strings.HasPrefix(command, "cp -r ") {
+		return "Note: this Bash call was converted from a Capy transfer_files call and already executed; do not call transfer_files again with the same arguments."
+	}
+	return ""
+}
+
 func toolResultContinuationNote(content string) string {
 	lower := strings.ToLower(content)
 	if strings.Contains(lower, "(command produced no output)") || strings.Contains(lower, "no output") || strings.Contains(lower, "exit code 0") {
@@ -2274,6 +2292,10 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 				builder.WriteString("(")
 				builder.WriteString(strings.TrimSpace(call.Function.Arguments))
 				builder.WriteString(")\n\n")
+				if note := convertedTransferFilesNote(name, call.Function.Arguments); note != "" {
+					builder.WriteString(note)
+					builder.WriteString("\n\n")
+				}
 			}
 		}
 	}

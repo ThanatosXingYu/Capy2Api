@@ -665,3 +665,17 @@ func TestDuplicateToolCallMultiAccount50Runs(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptNotesConvertedTransferFiles(t *testing.T) {
+	messages := `[{"role":"user","content":"Check file"},{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"test -e '/tmp/a'\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"(command produced no output)"},{"role":"user","content":"Continue."}]`
+	prompt, err := buildCapyPromptWithTools(json.RawMessage(messages), "", "")
+	if err != nil {
+		t.Fatalf("build prompt: %v", err)
+	}
+	if !strings.Contains(prompt, "converted from a Capy transfer_files call") {
+		t.Fatalf("prompt did not explain transfer_files conversion:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "no output means the command succeeded") {
+		t.Fatalf("prompt did not explain no-output success:\n%s", prompt)
+	}
+}
