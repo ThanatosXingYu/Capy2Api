@@ -1,9 +1,11 @@
 package app
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +150,28 @@ func setPoolAccountConnected(t *testing.T, env *fakeCapyEnv, accountID string, c
 		return nil
 	}); err != nil {
 		t.Fatalf("set connected for %s: %v", accountID, err)
+	}
+}
+
+func TestHandleAccountSyncAll(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.importAccountWithCookie("test-cookie-2")
+	request := httptest.NewRequest(http.MethodPost, "/api/accounts/sync-all", nil)
+	recorder := httptest.NewRecorder()
+	env.handler.HandleAccountSyncAll(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("sync-all status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var result struct {
+		Total     int `json:"total"`
+		Succeeded int `json:"succeeded"`
+		Failed    int `json:"failed"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode sync-all: %v", err)
+	}
+	if result.Total != 2 || result.Succeeded != 2 || result.Failed != 0 {
+		t.Fatalf("sync-all result = %+v, want total=2 succeeded=2 failed=0", result)
 	}
 }

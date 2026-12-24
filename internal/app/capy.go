@@ -863,7 +863,7 @@ func (s *CapySyncService) syncAll() {
 	if len(accounts) == 0 {
 		return
 	}
-	workers := 6
+	workers := 10
 	if len(accounts) < workers {
 		workers = len(accounts)
 	}

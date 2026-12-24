@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -468,6 +470,63 @@ func (a *API) HandleAccountSync(w http.ResponseWriter, r *http.Request) {
 	}
 	a.triggerDevicePool()
 	writeJSON(w, http.StatusOK, view)
+}
+
+type accountSyncFailure struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Error string `json:"error"`
+}
+
+func (a *API) HandleAccountSyncAll(w http.ResponseWriter, r *http.Request) {
+	accounts := a.store.Accounts()
+	if len(accounts) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{"total": 0, "succeeded": 0, "failed": 0, "failures": []accountSyncFailure{}})
+		return
+	}
+	type syncResult struct {
+		id   string
+		name string
+		err  error
+	}
+	results := make([]syncResult, len(accounts))
+	workers := 10
+	if len(accounts) < workers {
+		workers = len(accounts)
+	}
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range jobs {
+				account := accounts[index]
+				ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+				_, err := a.capy.Sync(ctx, account.ID)
+				cancel()
+				results[index] = syncResult{id: account.ID, name: account.Name, err: err}
+				if err != nil {
+					applyAccountSyncError(a.store, account.ID, err)
+				}
+			}
+		}()
+	}
+	for index := range accounts {
+		jobs <- index
+	}
+	close(jobs)
+	wg.Wait()
+	a.triggerDevicePool()
+	failures := make([]accountSyncFailure, 0)
+	for _, result := range results {
+		if result.err != nil {
+			failures = append(failures, accountSyncFailure{ID: result.id, Name: result.name, Error: result.err.Error()})
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"total": len(accounts), "succeeded": len(accounts) - len(failures), "failed": len(failures), "failures": failures,
+	})
 }
 
 func (a *API) HandleKeys(w http.ResponseWriter, _ *http.Request) {

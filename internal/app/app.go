@@ -78,6 +78,7 @@ func Run(frontendAssets fs.FS, version string) error {
 	adminMux.HandleFunc("POST /api/device-pool/reconcile", api.HandleDevicePoolReconcile)
 	adminMux.HandleFunc("PATCH /api/accounts/{id}", api.HandleAccountUpdate)
 	adminMux.HandleFunc("DELETE /api/accounts/{id}", api.HandleAccountDelete)
+	adminMux.HandleFunc("POST /api/accounts/sync-all", api.HandleAccountSyncAll)
 	adminMux.HandleFunc("POST /api/accounts/{id}/sync", api.HandleAccountSync)
 	adminMux.HandleFunc("GET /api/keys", api.HandleKeys)
 	adminMux.HandleFunc("POST /api/keys", api.HandleCreateKey)

@@ -528,39 +528,23 @@ export default function AccountsPage() {
 
   const runBatchSync = async () => {
     if (accounts.length === 0) return;
-    const targets = [...accounts];
-    const failures: Array<{ account: Account; reason: unknown }> = [];
-    const concurrency = Math.min(6, targets.length);
-    let nextIndex = 0;
-    let completed = 0;
+    const total = accounts.length;
     setBusy('sync:all');
-    setRefreshProgress({ label: '正在一键刷新账号', detail: `准备并行刷新 ${targets.length} 个账号（并发 ${concurrency}）`, current: 0, total: targets.length });
+    setRefreshProgress({ label: '正在一键刷新账号', detail: `正在并行刷新 ${total} 个账号（10 线程）`, current: 0, total });
     try {
-      const worker = async () => {
-        while (true) {
-          const index = nextIndex;
-          nextIndex += 1;
-          if (index >= targets.length) return;
-          const account = targets[index];
-          try {
-            await apiFetch(`/api/accounts/${account.id}/sync`, jsonRequest('POST'));
-          } catch (reason) {
-            failures.push({ account, reason });
-          }
-          completed += 1;
-          setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${completed}/${targets.length}${failures.length ? ` · 失败 ${failures.length}` : ''}`, current: completed, total: targets.length });
-        }
-      };
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      const result = await apiFetch<{ total: number; succeeded: number; failed: number; failures: Array<{ id: string; name: string; error: string }> }>('/api/accounts/sync-all', jsonRequest('POST'));
+      setRefreshProgress({ label: '正在一键刷新账号', detail: `已完成 ${result.total}/${result.total}${result.failed ? ` · 失败 ${result.failed}` : ''}`, current: result.total, total: result.total });
       await load();
-      if (failures.length === 0) {
-        showToast('success', '一键刷新完成', `${targets.length} 个账号已全部刷新成功`);
+      if (result.failed === 0) {
+        showToast('success', '一键刷新完成', `${result.total} 个账号已全部刷新成功`);
         return;
       }
-      const failedNames = failures.slice(0, 3).map(({ account }) => `“${account.name}”`).join('、');
-      const remaining = failures.length > 3 ? `等 ${failures.length} 个账号` : '';
-      const firstError = errorMessage(failures[0].reason, '未知错误');
-      showToast('error', '一键刷新部分失败', `${targets.length - failures.length} 个成功，${failures.length} 个失败；${failedNames}${remaining}：${firstError}`);
+      const failedNames = result.failures.slice(0, 3).map((failure) => `“${failure.name || failure.id}”`).join('、');
+      const remaining = result.failures.length > 3 ? `等 ${result.failures.length} 个账号` : '';
+      const firstError = result.failures[0]?.error || '未知错误';
+      showToast('error', '一键刷新部分失败', `${result.succeeded} 个成功，${result.failed} 个失败；${failedNames}${remaining}：${firstError}`);
+    } catch (reason) {
+      showToast('error', '一键刷新失败', errorMessage(reason, '请稍后重试'));
     } finally {
       setBusy('');
       setRefreshProgress(null);
