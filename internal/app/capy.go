@@ -801,8 +801,31 @@ func (c *CapyClient) CreateJam(ctx context.Context, accountID, orgID, modelID, r
 		}
 	}
 	var jam CapyJam
-	_, _, err := c.doAppJSON(ctx, accountID, http.MethodPost, "/app/orgs/"+url.PathEscape(orgID)+"/jams", payload, &jam)
+	var err error
+	for attempt := 0; attempt < 2; attempt++ {
+		_, _, err = c.doAppJSON(ctx, accountID, http.MethodPost, "/app/orgs/"+url.PathEscape(orgID)+"/jams", payload, &jam)
+		if err == nil || ctx.Err() != nil || !retryableCreateJamError(err) {
+			break
+		}
+		if !sleepContext(ctx, 300*time.Millisecond) {
+			break
+		}
+	}
 	return jam, err
+}
+
+func retryableCreateJamError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if isTimeoutError(err) {
+		return true
+	}
+	var apiError *capyAPIError
+	if errors.As(err, &apiError) {
+		return apiError.Status >= 500
+	}
+	return false
 }
 
 func (c *CapyClient) Events(ctx context.Context, accountID, orgID, jamID, after string) (CapyEventsPage, error) {

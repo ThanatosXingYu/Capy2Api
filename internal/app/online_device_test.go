@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -259,5 +260,20 @@ func TestCalculateTokensPerSecond(t *testing.T) {
 		if got := calculateTokensPerSecond(tc.record); got != tc.want {
 			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRetryableCreateJamError(t *testing.T) {
+	if !retryableCreateJamError(context.DeadlineExceeded) {
+		t.Fatalf("context deadline should be retryable when request context is still alive")
+	}
+	if retryableCreateJamError(context.Canceled) {
+		t.Fatalf("context canceled should not be retryable")
+	}
+	if !retryableCreateJamError(&capyAPIError{Status: http.StatusBadGateway, Message: "bad gateway"}) {
+		t.Fatalf("5xx API error should be retryable")
+	}
+	if retryableCreateJamError(&capyAPIError{Status: http.StatusBadRequest, Message: "bad request"}) {
+		t.Fatalf("4xx API error should not be retryable")
 	}
 }
