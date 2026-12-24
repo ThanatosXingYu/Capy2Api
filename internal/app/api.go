@@ -203,12 +203,13 @@ func (a *API) HandleAccountCredentialImport(w http.ResponseWriter, r *http.Reque
 
 func (a *API) HandleAccountLoginImport(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		Name         string `json:"name"`
-		Note         string `json:"note"`
-		Cookie       string `json:"cookie"`
-		ClientCookie string `json:"client_cookie"`
-		SessionID    string `json:"session_id"`
-		Enabled      *bool  `json:"enabled"`
+		Name          string `json:"name"`
+		Note          string `json:"note"`
+		Cookie        string `json:"cookie"`
+		ClientCookie  string `json:"client_cookie"`
+		SessionID     string `json:"session_id"`
+		LoginPassword string `json:"login_password"`
+		Enabled       *bool  `json:"enabled"`
 	}
 	if !decodeJSONBody(w, r, &request, 64<<10) {
 		return
@@ -243,6 +244,12 @@ func (a *API) HandleAccountLoginImport(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "保存登录态失败: " + err.Error()})
 		return
+	}
+	if loginPassword := strings.TrimSpace(request.LoginPassword); loginPassword != "" {
+		if err := a.store.SetAccountLoginPassword(view.ID, loginPassword); err != nil {
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "保存登录密码失败: " + err.Error()})
+			return
+		}
 	}
 	synced, syncErr := a.capy.Sync(r.Context(), view.ID)
 	if syncErr != nil {

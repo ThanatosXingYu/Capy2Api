@@ -382,6 +382,43 @@ func accountHasConnectedDevice(account AccountView) bool {
 	return false
 }
 
+func accountHasAdsModel(account AccountView) bool {
+	for _, model := range account.Models {
+		if model.Ads && model.Unavailable == "" {
+			return true
+		}
+	}
+	return false
+}
+
+func devicePoolModelRarity(accounts []AccountView) map[string]int {
+	counts := map[string]int{}
+	for _, account := range accounts {
+		seen := map[string]bool{}
+		for _, model := range account.Models {
+			if model.ID == "" || model.Unavailable != "" || seen[model.ID] {
+				continue
+			}
+			seen[model.ID] = true
+			counts[model.ID]++
+		}
+	}
+	scores := make(map[string]int, len(accounts))
+	for _, account := range accounts {
+		score := len(accounts) + 1
+		for _, model := range account.Models {
+			if model.ID == "" || model.Unavailable != "" {
+				continue
+			}
+			if count := counts[model.ID]; count > 0 && count < score {
+				score = count
+			}
+		}
+		scores[account.ID] = score
+	}
+	return scores
+}
+
 func (p *DevicePool) removeManagedContainer(ctx context.Context, container dockerContainerSummary, removeVolume bool, reason string) {
 	accountID := strings.TrimSpace(container.Labels[devicePoolAccountLabel])
 	if err := p.docker.removeContainer(ctx, container.ID); err != nil {
@@ -527,6 +564,31 @@ func (p *DevicePool) reconcile() {
 		maxTarget = size + 3
 	}
 
+	rarity := devicePoolModelRarity(eligible)
+	ranked := append([]AccountView(nil), eligible...)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		leftAds := accountHasAdsModel(ranked[i])
+		rightAds := accountHasAdsModel(ranked[j])
+		if leftAds != rightAds {
+			return leftAds
+		}
+		leftRarity, rightRarity := rarity[ranked[i].ID], rarity[ranked[j].ID]
+		if leftRarity != rightRarity {
+			return leftRarity < rightRarity
+		}
+		_, leftExisting := existing[ranked[i].ID]
+		_, rightExisting := existing[ranked[j].ID]
+		if leftExisting != rightExisting {
+			return leftExisting
+		}
+		leftConnected := accountHasConnectedDevice(ranked[i])
+		rightConnected := accountHasConnectedDevice(ranked[j])
+		if leftConnected != rightConnected {
+			return leftConnected
+		}
+		return ranked[i].CreatedAt.Before(ranked[j].CreatedAt)
+	})
+
 	target := make([]AccountView, 0, maxTarget)
 	selected := map[string]bool{}
 	for _, account := range accounts {
@@ -539,45 +601,35 @@ func (p *DevicePool) reconcile() {
 		target = append(target, account)
 		selected[account.ID] = true
 	}
-	for _, account := range accounts {
-		if len(target) >= maxTarget {
+	if priorityCount > 0 {
+		for _, account := range ranked {
+			if len(target) >= maxTarget {
+				break
+			}
+			if selected[account.ID] {
+				continue
+			}
+			if _, ok := existing[account.ID]; ok {
+				target = append(target, account)
+				selected[account.ID] = true
+			}
+		}
+	}
+	for _, account := range ranked {
+		if len(target) >= size {
 			break
 		}
 		if selected[account.ID] {
 			continue
 		}
-		if _, ok := existing[account.ID]; ok && eligibleIDs[account.ID] {
-			target = append(target, account)
-			selected[account.ID] = true
-		}
+		target = append(target, account)
+		selected[account.ID] = true
 	}
 	for accountID, container := range existing {
 		if !selected[accountID] {
 			p.removeManagedContainer(ctx, container, false, "pool size exceeded")
 			delete(existing, accountID)
 		}
-	}
-
-	candidates := make([]AccountView, 0, len(eligible))
-	for _, account := range eligible {
-		if !selected[account.ID] {
-			candidates = append(candidates, account)
-		}
-	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		leftConnected := accountHasConnectedDevice(candidates[i])
-		rightConnected := accountHasConnectedDevice(candidates[j])
-		if leftConnected != rightConnected {
-			return !leftConnected
-		}
-		return candidates[i].CreatedAt.Before(candidates[j].CreatedAt)
-	})
-	for _, account := range candidates {
-		if len(target) >= size {
-			break
-		}
-		target = append(target, account)
-		selected[account.ID] = true
 	}
 
 	for _, account := range target {

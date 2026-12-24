@@ -310,3 +310,107 @@ func TestDeviceOfflineErrorPrioritizesModelAccount(t *testing.T) {
 		t.Fatal("device_offline did not prioritize another account with the model")
 	}
 }
+
+func TestModelUnavailableErrorPrioritizesModelAccount(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	updated := env.config.Snapshot().Config
+	updated.DevicePoolEnabled = boolPointer(true)
+	updated.DevicePoolSize = 3
+	updated.DeviceImage = "capy2api-device:latest"
+	if err := env.config.Update(updated); err != nil {
+		t.Fatalf("config update: %v", err)
+	}
+	first := importPoolAccount(t, env, "first@example.com", "pass-first", "active")
+	second := importPoolAccount(t, env, "second@example.com", "pass-second", "active")
+	third := importPoolAccount(t, env, "third@example.com", "pass-third", "active")
+	for _, account := range []AccountView{first, second, third} {
+		setPoolAccountModel(t, env, account.ID, testAdsModel)
+		setPoolAccountConnected(t, env, account.ID, true)
+	}
+	_, server := newFakeDocker(t)
+	t.Setenv("DOCKER_HOST", server.URL)
+	pool := NewDevicePool(env.config, env.store, env.capy)
+	pool.reconcile()
+	fourth := importPoolAccount(t, env, "fourth@example.com", "pass-fourth", "active")
+	setPoolAccountModel(t, env, fourth.ID, testAdsModel)
+	setPoolAccountConnected(t, env, fourth.ID, false)
+	env.proxy.SetDevicePool(pool)
+	env.proxy.ensureDeviceForError("req_test", ModelRoute{Upstream: testAdsModel}, &capyRunError{Code: "model_unavailable"})
+	pool.mu.Lock()
+	_, prioritized := pool.priority[fourth.ID]
+	pool.mu.Unlock()
+	if !prioritized {
+		t.Fatal("model_unavailable did not prioritize another account with the model")
+	}
+}
+
+func TestDevicePoolPrefersAdsAccounts(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	updated := env.config.Snapshot().Config
+	updated.DevicePoolEnabled = boolPointer(true)
+	updated.DevicePoolSize = 3
+	updated.DeviceImage = "capy2api-device:latest"
+	if err := env.config.Update(updated); err != nil {
+		t.Fatalf("config update: %v", err)
+	}
+	common := CapyModel{ID: "common-model", Name: "common-model"}
+	ads := CapyModel{ID: testAdsModel, Name: testAdsModel, Ads: true}
+	for index := 0; index < 3; index++ {
+		account := importPoolAccount(t, env, fmt.Sprintf("plain%d@example.com", index), fmt.Sprintf("pass-plain%d", index), "active")
+		setPoolAccountModels(t, env, account.ID, []CapyModel{common})
+		setPoolAccountConnected(t, env, account.ID, true)
+	}
+	_, server := newFakeDocker(t)
+	t.Setenv("DOCKER_HOST", server.URL)
+	pool := NewDevicePool(env.config, env.store, env.capy)
+	pool.reconcile()
+	adsAccounts := make([]AccountView, 0, 2)
+	for index := 0; index < 2; index++ {
+		account := importPoolAccount(t, env, fmt.Sprintf("ads%d@example.com", index), fmt.Sprintf("pass-ads%d", index), "active")
+		setPoolAccountModels(t, env, account.ID, []CapyModel{common, ads})
+		setPoolAccountConnected(t, env, account.ID, false)
+		adsAccounts = append(adsAccounts, account)
+	}
+	pool.reconcile()
+	selected := map[string]bool{}
+	for _, container := range pool.Status().Containers {
+		selected[container.AccountID] = true
+	}
+	for _, account := range adsAccounts {
+		if !selected[account.ID] {
+			t.Fatalf("ads account %s was not selected; selected = %v", account.ID, selected)
+		}
+	}
+	if len(selected) != 3 {
+		t.Fatalf("selected containers = %d, want 3", len(selected))
+	}
+}
+
+func TestLoginImportStoresLoginPassword(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	body := `{"name":"Password Account","cookie":"test-cookie","login_password":"pass-imported"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/accounts/login-import", strings.NewReader(body))
+	recorder := httptest.NewRecorder()
+	env.handler.HandleAccountLoginImport(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("login import status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var view AccountView
+	if err := json.Unmarshal(recorder.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode login import: %v", err)
+	}
+	password, err := env.store.AccountLoginPassword(view.ID)
+	if err != nil || password != "pass-imported" {
+		t.Fatalf("stored login password = %q, err = %v, want pass-imported", password, err)
+	}
+}
+
+func setPoolAccountModels(t *testing.T, env *fakeCapyEnv, accountID string, models []CapyModel) {
+	t.Helper()
+	if _, err := env.store.UpdateAccount(accountID, func(account *Account) error {
+		account.Models = models
+		return nil
+	}); err != nil {
+		t.Fatalf("set models for %s: %v", accountID, err)
+	}
+}
