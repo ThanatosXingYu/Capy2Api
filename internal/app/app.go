@@ -76,6 +76,7 @@ func Run(frontendAssets fs.FS, version string) error {
 	adminMux.HandleFunc("GET /api/account-jobs/{id}", api.HandleAccountJob)
 	adminMux.HandleFunc("DELETE /api/accounts/errors", api.HandleErrorAccountsDelete)
 	adminMux.HandleFunc("DELETE /api/accounts/banned", api.HandleBannedAccountsDelete)
+	adminMux.HandleFunc("DELETE /api/accounts/cleanup", api.HandleInactiveAccountsDelete)
 	adminMux.HandleFunc("GET /api/device-pool", api.HandleDevicePool)
 	adminMux.HandleFunc("POST /api/device-pool/reconcile", api.HandleDevicePoolReconcile)
 	adminMux.HandleFunc("PATCH /api/accounts/{id}", api.HandleAccountUpdate)

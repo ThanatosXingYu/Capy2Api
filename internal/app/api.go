@@ -470,6 +470,27 @@ func (a *API) HandleBannedAccountsDelete(w http.ResponseWriter, _ *http.Request)
 	writeJSON(w, http.StatusOK, map[string]int{"deleted": len(accountIDs)})
 }
 
+func (a *API) HandleInactiveAccountsDelete(w http.ResponseWriter, r *http.Request) {
+	includePaused := queryBool(r.URL.Query().Get("paused"))
+	includeError := queryBool(r.URL.Query().Get("error"))
+	if !includePaused && !includeError {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "请选择要清除的账号类型"})
+		return
+	}
+	accountIDs, err := a.store.DeleteInactiveAccounts(includePaused, includeError)
+	if err != nil {
+		writeStoreError(w, err)
+		return
+	}
+	a.triggerDevicePool()
+	writeJSON(w, http.StatusOK, map[string]int{"deleted": len(accountIDs)})
+}
+
+func queryBool(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "1" || value == "true" || value == "yes"
+}
+
 func (a *API) HandleAccountSync(w http.ResponseWriter, r *http.Request) {
 	accountID := r.PathValue("id")
 	view, err := a.capy.Sync(r.Context(), accountID)

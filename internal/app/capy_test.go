@@ -747,6 +747,75 @@ func TestLoginImportSyncAndAccountLifecycle(t *testing.T) {
 	}
 }
 
+func TestHandleInactiveAccountsDelete(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	importAccount := func(email string) AccountView {
+		view, err := env.store.ImportAccountCredentials(Account{
+			Name: email, Enabled: true, User: UserInfo{ID: "user_" + email, Email: email},
+		}, "cookie-"+email, "")
+		if err != nil {
+			t.Fatalf("import %s: %v", email, err)
+		}
+		if _, err := env.store.UpdateAccount(view.ID, func(account *Account) error {
+			account.Status = "active"
+			account.OrgID = "org_1"
+			return nil
+		}); err != nil {
+			t.Fatalf("update %s: %v", email, err)
+		}
+		return view
+	}
+	active := importAccount("active@example.com")
+	paused := importAccount("paused@example.com")
+	errorAccount := importAccount("error@example.com")
+	if _, err := env.store.UpdateAccount(paused.ID, func(account *Account) error {
+		account.Enabled = false
+		account.Status = "active"
+		return nil
+	}); err != nil {
+		t.Fatalf("pause account: %v", err)
+	}
+	if _, err := env.store.UpdateAccount(errorAccount.ID, func(account *Account) error {
+		account.Status = "error"
+		account.LastError = "boom"
+		return nil
+	}); err != nil {
+		t.Fatalf("error account: %v", err)
+	}
+	badRequest := httptest.NewRequest(http.MethodDelete, "/api/accounts/cleanup", nil)
+	badRecorder := httptest.NewRecorder()
+	env.handler.HandleInactiveAccountsDelete(badRecorder, badRequest)
+	if badRecorder.Code != http.StatusBadRequest {
+		t.Fatalf("cleanup without selection status = %d, want 400", badRecorder.Code)
+	}
+	pausedRequest := httptest.NewRequest(http.MethodDelete, "/api/accounts/cleanup?paused=1", nil)
+	pausedRecorder := httptest.NewRecorder()
+	env.handler.HandleInactiveAccountsDelete(pausedRecorder, pausedRequest)
+	if pausedRecorder.Code != http.StatusOK {
+		t.Fatalf("cleanup paused status = %d, body = %s", pausedRecorder.Code, pausedRecorder.Body.String())
+	}
+	remaining := map[string]bool{}
+	for _, account := range env.store.Accounts() {
+		remaining[account.ID] = true
+	}
+	if remaining[paused.ID] || !remaining[active.ID] || !remaining[errorAccount.ID] {
+		t.Fatalf("cleanup paused remaining = %v", remaining)
+	}
+	errorRequest := httptest.NewRequest(http.MethodDelete, "/api/accounts/cleanup?error=1", nil)
+	errorRecorder := httptest.NewRecorder()
+	env.handler.HandleInactiveAccountsDelete(errorRecorder, errorRequest)
+	if errorRecorder.Code != http.StatusOK {
+		t.Fatalf("cleanup error status = %d, body = %s", errorRecorder.Code, errorRecorder.Body.String())
+	}
+	remaining = map[string]bool{}
+	for _, account := range env.store.Accounts() {
+		remaining[account.ID] = true
+	}
+	if remaining[errorAccount.ID] || !remaining[active.ID] || len(remaining) != 1 {
+		t.Fatalf("cleanup error remaining = %v", remaining)
+	}
+}
+
 func TestProxyChatCompletionsNonStreamingAndStreaming(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	account := env.importAccount()

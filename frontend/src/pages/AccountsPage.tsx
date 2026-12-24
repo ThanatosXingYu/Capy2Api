@@ -13,6 +13,14 @@ const statusMeta = {
   banned: { label: '已封禁', color: 'danger' as const },
 };
 
+const statusOrder: Record<keyof typeof statusMeta, number> = {
+  active: 0,
+  paused: 1,
+  error: 2,
+  syncing: 2,
+  banned: 3,
+};
+
 function modelIsFree(model: Account['models'][number]) {
   return Boolean(model.ads) || (model.pricing?.input === 0 && model.pricing?.output === 0);
 }
@@ -208,7 +216,9 @@ export default function AccountsPage() {
   const hadRunningJob = useRef(false);
   const loginModal = useDisclosure();
   const deleteModal = useDisclosure();
-  const deleteErrorsModal = useDisclosure();
+  const cleanupModal = useDisclosure();
+  const [cleanupPaused, setCleanupPaused] = useState(true);
+  const [cleanupError, setCleanupError] = useState(true);
   const editModal = useDisclosure();
   const detailModal = useDisclosure();
   const jobDetailModal = useDisclosure();
@@ -285,7 +295,14 @@ export default function AccountsPage() {
           || (account.note || '').toLowerCase().includes(normalized);
         return matchesQuery && (!statusFilter || accountStatusKey(account) === statusFilter);
       })
-      .sort((left, right) => Number(connectedDevices(right).length > 0) - Number(connectedDevices(left).length > 0));
+      .sort((left, right) => {
+        const leftGroup = statusOrder[accountStatusKey(left)];
+        const rightGroup = statusOrder[accountStatusKey(right)];
+        if (leftGroup !== rightGroup) {
+          return leftGroup - rightGroup;
+        }
+        return Number(connectedDevices(right).length > 0) - Number(connectedDevices(left).length > 0);
+      });
   }, [accounts, query, statusFilter]);
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paginated = useMemo(() => filtered.slice((page - 1) * pageSize, page * pageSize), [filtered, page, pageSize]);
@@ -624,17 +641,21 @@ export default function AccountsPage() {
     }
   };
 
-  const removeBannedAccounts = async () => {
-    setBusy('delete:banned');
-    setRefreshProgress({ label: '正在删除被封账号', detail: `正在清理 ${bannedCount} 个账号及其设备容器`, current: 0, total: 1 });
+  const removeInactiveAccounts = async () => {
+    if (!cleanupPaused && !cleanupError) return;
+    setBusy('delete:inactive');
+    const params = new URLSearchParams();
+    if (cleanupPaused) params.set('paused', '1');
+    if (cleanupError) params.set('error', '1');
+    setRefreshProgress({ label: '正在清除异常账号', detail: '正在清理已选中的账号及其设备容器', current: 0, total: 1 });
     try {
-      const result = await apiFetch<{ deleted: number }>('/api/accounts/banned', { method: 'DELETE' });
-      setRefreshProgress({ label: '正在删除被封账号', detail: `已删除 ${result.deleted} 个账号，正在刷新列表`, current: 1, total: 1 });
-      deleteErrorsModal.onClose();
+      const result = await apiFetch<{ deleted: number }>(`/api/accounts/cleanup?${params.toString()}`, { method: 'DELETE' });
+      setRefreshProgress({ label: '正在清除异常账号', detail: `已删除 ${result.deleted} 个账号，正在刷新列表`, current: 1, total: 1 });
+      cleanupModal.onClose();
       await Promise.all([load(), loadPool()]);
-      showToast('success', '被封账号已删除', `已删除 ${result.deleted} 个被封账号`);
+      showToast('success', '异常账号已清除', `已删除 ${result.deleted} 个账号`);
     } catch (requestError) {
-      showToast('error', '删除被封账号失败', errorMessage(requestError, '请稍后重试'));
+      showToast('error', '清除异常账号失败', errorMessage(requestError, '请稍后重试'));
     } finally {
       setBusy('');
       setRefreshProgress(null);
@@ -649,9 +670,15 @@ export default function AccountsPage() {
   const activeCount = accounts.filter((account) => account.enabled && account.status === 'active').length;
   const bannedCount = accounts.filter(accountIsBanned).length;
   const pausedCount = Math.max(0, accounts.length - activeCount - bannedCount);
+  const pausedAccounts = accounts.filter((account) => accountStatusKey(account) === 'paused');
+  const errorAccounts = accounts.filter((account) => {
+    const status = accountStatusKey(account);
+    return status === 'error' || status === 'banned';
+  });
+  const inactiveCount = pausedAccounts.length + errorAccounts.length;
   const onlineDeviceAccountCount = accounts.filter((account) => connectedDevices(account).length > 0).length;
   const modelCount = new Set(accounts.flatMap((account) => account.models.map((model) => model.id))).size;
-  const batchBusy = busy === 'sync:all' || busy === 'delete:banned';
+  const batchBusy = busy === 'sync:all' || busy === 'delete:inactive';
   const runningJob = jobs.find((job) => job.status === 'running') || null;
   const jobRunning = Boolean(runningJob);
   const poolRunning = poolContainers.filter((container) => container.running).length;
@@ -808,7 +835,7 @@ export default function AccountsPage() {
             </select>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:flex">
-            <Button className="col-span-2 sm:col-auto" color="danger" isDisabled={loading || bannedCount === 0 || (Boolean(busy) && busy !== 'delete:banned')} isLoading={busy === 'delete:banned'} radius="sm" startContent={busy === 'delete:banned' ? null : <Trash2 size={16} />} variant="flat" onPress={deleteErrorsModal.onOpen}>一键删除被封账号{bannedCount > 0 ? ` (${bannedCount})` : ''}</Button>
+            <Button className="col-span-2 sm:col-auto" color="danger" isDisabled={loading || inactiveCount === 0 || (Boolean(busy) && busy !== 'delete:inactive')} isLoading={busy === 'delete:inactive'} radius="sm" startContent={busy === 'delete:inactive' ? null : <Trash2 size={16} />} variant="flat" onPress={() => { setCleanupPaused(true); setCleanupError(true); cleanupModal.onOpen(); }}>一键清除异常账号{inactiveCount > 0 ? ` (${inactiveCount})` : ''}</Button>
             <Button className="col-span-2 sm:col-auto" isDisabled={loading || accounts.length === 0 || (Boolean(busy) && busy !== 'sync:all')} isLoading={busy === 'sync:all'} radius="sm" startContent={busy === 'sync:all' ? null : <RefreshCw size={16} />} variant="bordered" onPress={() => void runBatchSync()}>一键刷新</Button>
           </div>
         </div>
@@ -1058,13 +1085,27 @@ export default function AccountsPage() {
         </>}</ModalContent>
       </Modal>
 
-      <Modal isOpen={deleteErrorsModal.isOpen} radius="sm" size="sm" onOpenChange={deleteErrorsModal.onOpenChange}>
+      <Modal isOpen={cleanupModal.isOpen} radius="sm" size="sm" onOpenChange={cleanupModal.onOpenChange}>
         <ModalContent>{(onClose) => <>
-          <ModalHeader>删除被封账号</ModalHeader>
-          <ModalBody><p className="text-sm leading-6 text-zinc-600">将永久删除当前 {bannedCount} 个被封账号，包括其 Capy 登录态、模型路由和自动设备池中的设备容器。此操作不可撤销。</p></ModalBody>
+          <ModalHeader>清除异常账号</ModalHeader>
+          <ModalBody>
+            <p className="text-sm leading-6 text-zinc-600">选择要清除的账号类型。将永久删除所选账号，包括其 Capy 登录态、模型路由和自动设备池中的设备容器。此操作不可撤销。</p>
+            <div className="mt-4 space-y-2">
+              <label className="flex cursor-pointer items-center gap-3 rounded-md border border-zinc-200 px-3 py-2.5 text-sm text-zinc-700">
+                <input type="checkbox" className="h-4 w-4 accent-red-600" checked={cleanupPaused} onChange={(event) => setCleanupPaused(event.target.checked)} />
+                <span className="flex-1">已暂停账号</span>
+                <span className="text-xs text-zinc-400">{pausedAccounts.length} 个</span>
+              </label>
+              <label className="flex cursor-pointer items-center gap-3 rounded-md border border-zinc-200 px-3 py-2.5 text-sm text-zinc-700">
+                <input type="checkbox" className="h-4 w-4 accent-red-600" checked={cleanupError} onChange={(event) => setCleanupError(event.target.checked)} />
+                <span className="flex-1">异常账号</span>
+                <span className="text-xs text-zinc-400">{errorAccounts.length} 个</span>
+              </label>
+            </div>
+          </ModalBody>
           <ModalFooter>
             <Button radius="sm" variant="light" onPress={onClose}>取消</Button>
-            <Button color="danger" isLoading={busy === 'delete:banned'} radius="sm" onPress={() => void removeBannedAccounts()}>确认删除</Button>
+            <Button color="danger" isDisabled={!cleanupPaused && !cleanupError} isLoading={busy === 'delete:inactive'} radius="sm" onPress={() => void removeInactiveAccounts()}>确认清除</Button>
           </ModalFooter>
         </>}</ModalContent>
       </Modal>
