@@ -148,7 +148,7 @@ func defaultConfig() (Config, error) {
 		CapyClientSurface:  defaultCapyClientSurface,
 		CapyClientFeatures: defaultCapyClientFeatures,
 		CapyTimezone:       defaultCapyTimezone,
-		RequestTimeoutSecs: 120,
+		RequestTimeoutSecs: 300,
 	}
 	if _, err := normalizeConfig(&config); err != nil {
 		return Config{}, err
