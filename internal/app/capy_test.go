@@ -194,11 +194,15 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
 		case "working_only":
+			text := "WORKING"
+			if assistantText != "" {
+				text = assistantText
+			}
 			items = append(items, map[string]any{
 				"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
 				"payload": map[string]any{
 					"blocks": []any{
-						map[string]any{"id": "b1", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "working", "text": "WORKING"}},
+						map[string]any{"id": "b1", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "working", "text": text}},
 						map[string]any{"id": "b2", "type": "tool_use", "toolName": "end_turn", "args": map[string]any{}},
 					},
 					"stopReason": "tool_use",

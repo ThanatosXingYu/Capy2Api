@@ -371,6 +371,34 @@ func TestEmptyResponseRetriesNextAccount(t *testing.T) {
 	}
 }
 
+func TestWorkingMessageToolCallFallback(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccount()
+	env.setEventMode("working_only")
+	env.setAssistantText(`{"tool_calls":[{"name":"get_weather","arguments":{"city":"Shanghai"}}]}`)
+	body := fmt.Sprintf(`{"model":%q,"input":"What is the weather in Shanghai?","tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testWeatherTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var response map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	output, _ := response["output"].([]any)
+	found := false
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "function_call" && item["name"] == "get_weather" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("working message tool call was not parsed: %s", recorder.Body.String())
+	}
+}
+
 func TestAccountRotationOnQuotaError(t *testing.T) {
 	env := newFakeCapyEnv(t)
 	first := env.importAccountWithCookie("test-cookie")
