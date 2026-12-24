@@ -1053,6 +1053,7 @@ func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
 		call.Function.Arguments = arguments
 		calls = append(calls, call)
 	}
+	vars := collectJSVariables(code)
 	for index := 0; index < len(code); {
 		ch := code[index]
 		if ch == '"' || ch == '\'' || ch == '`' {
@@ -1130,7 +1131,7 @@ func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
 			}
 			args := map[string]any{}
 			if argText != "" {
-				value, err := parseJSValue(argText)
+				value, err := parseJSValueWithVars(argText, vars)
 				if err != nil {
 					continue
 				}
@@ -1177,8 +1178,11 @@ func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
 		}
 		arguments := "{}"
 		if argText != "" {
-			value, err := parseJSValue(argText)
+			value, err := parseJSValueWithVars(argText, vars)
 			if err != nil {
+				if expandMapToolCall(code, start, argText, clientTool, vars, addCall) {
+					continue
+				}
 				continue
 			}
 			object, ok := value.(map[string]any)
@@ -1196,12 +1200,184 @@ func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
 	return calls
 }
 
+func collectJSVariables(code string) map[string]any {
+	vars := map[string]any{}
+	for index := 0; index < len(code); {
+		ch := code[index]
+		if ch == '"' || ch == '\'' || ch == '`' {
+			index = skipJSString(code, index)
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '/' {
+			if next := strings.IndexByte(code[index:], '\n'); next >= 0 {
+				index += next + 1
+			} else {
+				break
+			}
+			continue
+		}
+		if ch == '/' && index+1 < len(code) && code[index+1] == '*' {
+			if end := strings.Index(code[index+2:], "*/"); end >= 0 {
+				index += end + 4
+			} else {
+				break
+			}
+			continue
+		}
+		matched := false
+		for _, keyword := range []string{"const ", "let ", "var "} {
+			if !strings.HasPrefix(code[index:], keyword) {
+				continue
+			}
+			pos := index + len(keyword)
+			for pos < len(code) && isJSSpace(code[pos]) {
+				pos++
+			}
+			start := pos
+			for pos < len(code) && isJSIdentChar(code[pos]) {
+				pos++
+			}
+			name := code[start:pos]
+			if name == "" || !isJSIdentStart(name[0]) {
+				break
+			}
+			for pos < len(code) && isJSSpace(code[pos]) {
+				pos++
+			}
+			if pos >= len(code) || code[pos] != '=' {
+				break
+			}
+			pos++
+			for pos < len(code) && isJSSpace(code[pos]) {
+				pos++
+			}
+			value, end, err := parseJSValuePrefix(code[pos:], vars)
+			if err == nil {
+				vars[name] = value
+				index = pos + end
+			} else if next := strings.IndexAny(code[pos:], ";\n"); next >= 0 {
+				index = pos + next + 1
+			} else {
+				index = len(code)
+			}
+			matched = true
+			break
+		}
+		if matched {
+			continue
+		}
+		index++
+	}
+	return vars
+}
+
+func expandMapToolCall(code string, callStart int, argText, clientTool string, vars map[string]any, addCall func(string, string)) bool {
+	mapIndex := strings.LastIndex(code[:callStart], ".map(")
+	if mapIndex < 0 {
+		return false
+	}
+	pos := mapIndex - 1
+	for pos >= 0 && isJSSpace(code[pos]) {
+		pos--
+	}
+	var array []any
+	if pos >= 0 && code[pos] == ']' {
+		depth := 0
+		start := -1
+		for index := pos; index >= 0; index-- {
+			if code[index] == ']' {
+				depth++
+			}
+			if code[index] == '[' {
+				depth--
+				if depth == 0 {
+					start = index
+					break
+				}
+			}
+		}
+		if start < 0 {
+			return false
+		}
+		value, err := parseJSValueWithVars(code[start:pos+1], vars)
+		if err != nil {
+			return false
+		}
+		array, _ = value.([]any)
+	} else {
+		end := pos + 1
+		start := end
+		for start > 0 && isJSIdentChar(code[start-1]) {
+			start--
+		}
+		value, ok := vars[code[start:end]]
+		if !ok {
+			return false
+		}
+		array, _ = value.([]any)
+	}
+	if len(array) == 0 {
+		return false
+	}
+	pos = mapIndex + len(".map(")
+	for pos < len(code) && isJSSpace(code[pos]) {
+		pos++
+	}
+	if pos < len(code) && code[pos] == '(' {
+		pos++
+		for pos < len(code) && isJSSpace(code[pos]) {
+			pos++
+		}
+	}
+	start := pos
+	for pos < len(code) && isJSIdentChar(code[pos]) {
+		pos++
+	}
+	param := code[start:pos]
+	if param == "" {
+		return false
+	}
+	for pos < len(code) && isJSSpace(code[pos]) {
+		pos++
+	}
+	if !strings.HasPrefix(code[pos:], "=>") || callStart < pos {
+		return false
+	}
+	added := false
+	for _, element := range array {
+		localVars := make(map[string]any, len(vars)+1)
+		for key, value := range vars {
+			localVars[key] = value
+		}
+		localVars[param] = element
+		value, err := parseJSValueWithVars(argText, localVars)
+		if err != nil {
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		encoded, err := json.Marshal(object)
+		if err != nil {
+			continue
+		}
+		addCall(clientTool, string(encoded))
+		added = true
+	}
+	return added
+}
+
 func isJSSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
 func isJSIdentChar(ch byte) bool {
 	return ch == '_' || ch == '$' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+}
+
+func isJSIdentStart(ch byte) bool {
+	return ch == '_' || ch == '$' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
 }
 
 func skipJSString(code string, start int) int {
@@ -1258,10 +1434,15 @@ func findMatchingParen(code string, open int) (int, bool) {
 type jsValueParser struct {
 	text string
 	pos  int
+	vars map[string]any
 }
 
 func parseJSValue(text string) (any, error) {
-	parser := &jsValueParser{text: text}
+	return parseJSValueWithVars(text, nil)
+}
+
+func parseJSValueWithVars(text string, vars map[string]any) (any, error) {
+	parser := &jsValueParser{text: text, vars: vars}
 	value, err := parser.parseValue()
 	if err != nil {
 		return nil, err
@@ -1271,6 +1452,15 @@ func parseJSValue(text string) (any, error) {
 		return nil, fmt.Errorf("unexpected JS input at %d", parser.pos)
 	}
 	return value, nil
+}
+
+func parseJSValuePrefix(text string, vars map[string]any) (any, int, error) {
+	parser := &jsValueParser{text: text, vars: vars}
+	value, err := parser.parseValue()
+	if err != nil {
+		return nil, 0, err
+	}
+	return value, parser.pos, nil
 }
 
 func (p *jsValueParser) skipSpace() {
@@ -1310,6 +1500,17 @@ func (p *jsValueParser) parseValue() (any, error) {
 	if p.text[p.pos] == '-' || (p.text[p.pos] >= '0' && p.text[p.pos] <= '9') {
 		return p.parseNumber()
 	}
+	if isJSIdentStart(p.text[p.pos]) {
+		start := p.pos
+		for p.pos < len(p.text) && isJSIdentChar(p.text[p.pos]) {
+			p.pos++
+		}
+		name := p.text[start:p.pos]
+		if value, ok := p.vars[name]; ok {
+			return value, nil
+		}
+		return nil, fmt.Errorf("unknown JS variable %q", name)
+	}
 	return nil, fmt.Errorf("unsupported JS value at %d", p.pos)
 }
 
@@ -1343,13 +1544,23 @@ func (p *jsValueParser) parseObject() (any, error) {
 			key = p.text[start:p.pos]
 		}
 		p.skipSpace()
-		if p.pos >= len(p.text) || p.text[p.pos] != ':' {
-			return nil, fmt.Errorf("expected ':' at %d", p.pos)
-		}
-		p.pos++
-		value, err := p.parseValue()
-		if err != nil {
-			return nil, err
+		var value any
+		if p.pos < len(p.text) && (p.text[p.pos] == ',' || p.text[p.pos] == '}') {
+			resolved, ok := p.vars[key]
+			if !ok {
+				return nil, fmt.Errorf("unknown JS shorthand variable %q", key)
+			}
+			value = resolved
+		} else {
+			if p.pos >= len(p.text) || p.text[p.pos] != ':' {
+				return nil, fmt.Errorf("expected ':' at %d", p.pos)
+			}
+			p.pos++
+			parsed, err := p.parseValue()
+			if err != nil {
+				return nil, err
+			}
+			value = parsed
 		}
 		object[key] = value
 		p.skipSpace()

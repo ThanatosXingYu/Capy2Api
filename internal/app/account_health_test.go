@@ -307,6 +307,31 @@ return { na, ts, r, b };`
 	}
 }
 
+func TestNativeExecuteMapExpandsClientToolCalls(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{{Name: "node_detail"}}}
+	code := `const ids = [70117, 70126, 70124, 70121];
+const out = await Promise.allSettled(ids.map(id => tools.node_detail({ id })));
+return ids.map((id, i) => ({ id }));`
+	block := capyBlock{ToolName: "execute", Args: json.RawMessage(mustStressJSON(map[string]any{"code": code}))}
+	calls, ok := nativeToolCallToClientCalls(block, spec)
+	if !ok || len(calls) != 4 {
+		t.Fatalf("calls = %+v, ok = %v, want 4 expanded calls", calls, ok)
+	}
+	wantIDs := []float64{70117, 70126, 70124, 70121}
+	for index, call := range calls {
+		if call.Function.Name != "node_detail" {
+			t.Fatalf("call %d name = %q", index, call.Function.Name)
+		}
+		var args map[string]any
+		if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+			t.Fatalf("call %d args: %v", index, err)
+		}
+		if args["id"] != wantIDs[index] {
+			t.Fatalf("call %d args = %+v, want id %v", index, args, wantIDs[index])
+		}
+	}
+}
+
 func TestNativeTransferFilesConvertsToBash(t *testing.T) {
 	spec := &toolCallingSpec{Tools: []chatToolDefinition{{Name: "Bash"}}}
 	block := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/app/data/tasks/92/i70080/main.dart.js"},"to":{"machine":"primary","path":"/app/data/tasks/92/i70094/main.dart.js"}}`)}
