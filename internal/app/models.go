@@ -179,6 +179,40 @@ func (r *ModelRouter) ResolveCandidates(requested string, key APIKey) ([]ModelRo
 	return r.ResolveCandidatesWithStrategy(requested, key, normalizeRouteStrategy(key.RouteStrategy))
 }
 
+type noOnlineDeviceError struct {
+	Model string
+}
+
+func (e *noOnlineDeviceError) Error() string {
+	return "no active account with an online device is available for this model"
+}
+
+func (r *ModelRouter) candidateAccounts(selected *ModelView, requireOnlineDevice bool) []modelCandidate {
+	var candidates []modelCandidate
+	for _, accountView := range r.store.Accounts() {
+		if !accountView.Enabled || accountView.Status != "active" || strings.TrimSpace(accountView.OrgID) == "" {
+			continue
+		}
+		if accountView.CooldownUntil != nil && accountView.CooldownUntil.After(time.Now()) {
+			continue
+		}
+		if requireOnlineDevice && !accountHasConnectedDevice(accountView) {
+			continue
+		}
+		account, _, _, err := r.store.Account(accountView.ID)
+		if err != nil {
+			continue
+		}
+		for _, model := range account.Models {
+			if model.ID == selected.Upstream && model.Unavailable == "" {
+				candidates = append(candidates, modelCandidate{account: account, model: model})
+				break
+			}
+		}
+	}
+	return candidates
+}
+
 func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey, strategy string) ([]ModelRoute, error) {
 	requested = strings.TrimSpace(requested)
 	if requested == "" {
@@ -198,26 +232,11 @@ func (r *ModelRouter) ResolveCandidatesWithStrategy(requested string, key APIKey
 	if len(key.AllowedModels) > 0 && !containsString(key.AllowedModels, requested) && !containsString(key.AllowedModels, selected.Upstream) && !containsString(key.AllowedModels, selected.Alias) {
 		return nil, errors.New("API key is not allowed to use this model")
 	}
-	var candidates []modelCandidate
-	for _, accountView := range r.store.Accounts() {
-		if !accountView.Enabled || accountView.Status != "active" || strings.TrimSpace(accountView.OrgID) == "" {
-			continue
-		}
-		if accountView.CooldownUntil != nil && accountView.CooldownUntil.After(time.Now()) {
-			continue
-		}
-		account, _, _, err := r.store.Account(accountView.ID)
-		if err != nil {
-			continue
-		}
-		for _, model := range account.Models {
-			if model.ID == selected.Upstream && model.Unavailable == "" {
-				candidates = append(candidates, modelCandidate{account: account, model: model})
-				break
-			}
-		}
-	}
+	candidates := r.candidateAccounts(selected, true)
 	if len(candidates) == 0 {
+		if len(r.candidateAccounts(selected, false)) > 0 {
+			return nil, &noOnlineDeviceError{Model: selected.Upstream}
+		}
 		return nil, errors.New("no active account is available for this model")
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {

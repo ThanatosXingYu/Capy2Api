@@ -14,11 +14,12 @@ import (
 )
 
 type Proxy struct {
-	config   *ConfigManager
-	store    *Store
-	router   *ModelRouter
-	capy     *CapyClient
-	onBanned func()
+	config     *ConfigManager
+	store      *Store
+	router     *ModelRouter
+	capy       *CapyClient
+	devicePool *DevicePool
+	onBanned   func()
 }
 
 type tokenUsage struct {
@@ -72,6 +73,52 @@ func (w *auditResponseWriter) Unwrap() http.ResponseWriter {
 
 func NewProxy(config *ConfigManager, store *Store, router *ModelRouter, capy *CapyClient) *Proxy {
 	return &Proxy{config: config, store: store, router: router, capy: capy}
+}
+
+func (p *Proxy) SetDevicePool(pool *DevicePool) {
+	p.devicePool = pool
+}
+
+func (p *Proxy) resolveRoutesWithDeviceWait(ctx context.Context, requestedModel string, key APIKey, timeout time.Duration) ([]ModelRoute, error) {
+	routes, err := p.router.ResolveCandidates(requestedModel, key)
+	if err == nil {
+		return routes, nil
+	}
+	var noDevice *noOnlineDeviceError
+	if !errors.As(err, &noDevice) || p.devicePool == nil || !p.devicePool.EnsureModelDevice(noDevice.Model, false) {
+		return nil, err
+	}
+	waitTimeout := timeout / 2
+	if waitTimeout > 60*time.Second {
+		waitTimeout = 60 * time.Second
+	}
+	if waitTimeout < 2*time.Second {
+		waitTimeout = 2 * time.Second
+	}
+	deadline := time.Now().Add(waitTimeout)
+	log.Printf("request waiting for online device model=%s timeout=%s", noDevice.Model, waitTimeout)
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+		routes, err = p.router.ResolveCandidates(requestedModel, key)
+		if err == nil {
+			log.Printf("online device ready model=%s waited=%s", noDevice.Model, time.Since(deadline.Add(-waitTimeout)).Round(time.Millisecond))
+			return routes, nil
+		}
+		if !errors.As(err, &noDevice) {
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			log.Printf("request timed out waiting for online device model=%s waited=%s", noDevice.Model, waitTimeout)
+			return nil, err
+		}
+		p.devicePool.Trigger()
+	}
 }
 
 func (p *Proxy) HandleModels(w http.ResponseWriter, _ *http.Request, _ APIKey) {
@@ -196,8 +243,19 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 		_ = json.Unmarshal(raw, &requestedModel)
 	}
 	audit.Model = requestedModel
-	routes, err := p.router.ResolveCandidates(requestedModel, key)
+	timeout := time.Duration(config.RequestTimeoutSecs) * time.Second
+	routes, err := p.resolveRoutesWithDeviceWait(r.Context(), requestedModel, key, timeout)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			audit.Error = "timed out waiting for an online device"
+			writeOpenAIError(w, http.StatusGatewayTimeout, "device_wait_timeout", audit.Error)
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			audit.Error = "request canceled while waiting for an online device"
+			writeOpenAIError(w, http.StatusRequestTimeout, "request_canceled", audit.Error)
+			return
+		}
 		status := http.StatusBadRequest
 		code := "model_not_found"
 		if strings.Contains(err.Error(), "no active account") {
@@ -278,7 +336,6 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			requestID, r.URL.Path, requestedModel, toolCount, historyFunctionCalls, historyFunctionCallOutputs, rawToolChoiceValue(payload), effectiveToolChoiceValue(toolSpec))
 	}
 
-	timeout := time.Duration(config.RequestTimeoutSecs) * time.Second
 	requestContext, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 

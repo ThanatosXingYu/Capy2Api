@@ -250,16 +250,18 @@ export default function AccountsPage() {
 
   const filtered = useMemo(() => {
     const normalized = query.trim().toLowerCase();
-    return accounts.filter((account) => {
-      const matchesQuery = !normalized
-        || account.name.toLowerCase().includes(normalized)
-        || (account.user.email || '').toLowerCase().includes(normalized)
-        || (account.user.username || '').toLowerCase().includes(normalized)
-        || account.id.includes(normalized)
-        || (account.org_id || '').toLowerCase().includes(normalized)
-        || (account.note || '').toLowerCase().includes(normalized);
-      return matchesQuery && (!statusFilter || account.status === statusFilter);
-    });
+    return accounts
+      .filter((account) => {
+        const matchesQuery = !normalized
+          || account.name.toLowerCase().includes(normalized)
+          || (account.user.email || '').toLowerCase().includes(normalized)
+          || (account.user.username || '').toLowerCase().includes(normalized)
+          || account.id.includes(normalized)
+          || (account.org_id || '').toLowerCase().includes(normalized)
+          || (account.note || '').toLowerCase().includes(normalized);
+        return matchesQuery && (!statusFilter || account.status === statusFilter);
+      })
+      .sort((left, right) => Number(connectedDevices(right).length > 0) - Number(connectedDevices(left).length > 0));
   }, [accounts, query, statusFilter]);
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
   const paginated = useMemo(() => filtered.slice((page - 1) * pageSize, page * pageSize), [filtered, page, pageSize]);

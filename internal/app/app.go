@@ -49,6 +49,7 @@ func Run(frontendAssets fs.FS, version string) error {
 	api := NewAPI(store, capy, models, proxy, config)
 	devicePool := NewDevicePool(config, store, capy)
 	api.SetDevicePool(devicePool)
+	proxy.SetDevicePool(devicePool)
 	proxy.SetAccountBannedHook(devicePool.Trigger)
 	devicePool.Start()
 	defer devicePool.Close()

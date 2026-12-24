@@ -23,6 +23,7 @@ const (
 	devicePoolReconcileEvery = 5 * time.Second
 	devicePoolSyncFreshEvery = 15 * time.Second
 	devicePoolSyncIdleEvery  = 60 * time.Second
+	devicePoolDemandTTL      = 5 * time.Minute
 )
 
 type DevicePoolContainer struct {
@@ -205,6 +206,7 @@ type DevicePool struct {
 	status    DevicePoolStatus
 	startedAt map[string]time.Time
 	lastSync  map[string]time.Time
+	priority  map[string]time.Time
 
 	reconcileMu sync.Mutex
 }
@@ -213,7 +215,7 @@ func NewDevicePool(config *ConfigManager, store *Store, capy *CapyClient) *Devic
 	return &DevicePool{
 		config: config, store: store, capy: capy, docker: newDockerAPI(),
 		stop: make(chan struct{}), done: make(chan struct{}), trigger: make(chan struct{}, 1),
-		startedAt: map[string]time.Time{}, lastSync: map[string]time.Time{},
+		startedAt: map[string]time.Time{}, lastSync: map[string]time.Time{}, priority: map[string]time.Time{},
 	}
 }
 
@@ -254,6 +256,44 @@ func (p *DevicePool) Trigger() {
 	}
 }
 
+func (p *DevicePool) EnsureModelDevice(modelID string, requireToolCapable bool) bool {
+	if p == nil {
+		return false
+	}
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" || !devicePoolEnabled(p.config.Snapshot().Config) {
+		return false
+	}
+	now := time.Now()
+	for _, account := range p.store.Accounts() {
+		if !devicePoolAccountEligible(account) {
+			continue
+		}
+		if requireToolCapable && account.ToolCapable != nil && !*account.ToolCapable {
+			continue
+		}
+		if _, err := p.store.AccountLoginPassword(account.ID); err != nil {
+			continue
+		}
+		hasModel := false
+		for _, model := range account.Models {
+			if model.ID == modelID && model.Unavailable == "" {
+				hasModel = true
+				break
+			}
+		}
+		if !hasModel || accountHasConnectedDevice(account) {
+			continue
+		}
+		p.mu.Lock()
+		p.priority[account.ID] = now.Add(devicePoolDemandTTL)
+		p.mu.Unlock()
+		p.Trigger()
+		return true
+	}
+	return false
+}
+
 func (p *DevicePool) Status() DevicePoolStatus {
 	snapshot := p.config.Snapshot()
 	p.mu.Lock()
@@ -289,6 +329,7 @@ func (p *DevicePool) forgetAccount(accountID string) {
 	p.mu.Lock()
 	delete(p.startedAt, accountID)
 	delete(p.lastSync, accountID)
+	delete(p.priority, accountID)
 	p.mu.Unlock()
 }
 
@@ -461,11 +502,46 @@ func (p *DevicePool) reconcile() {
 		}
 	}
 
-	target := make([]AccountView, 0, size)
+	p.mu.Lock()
+	for accountID, expires := range p.priority {
+		if now.After(expires) {
+			delete(p.priority, accountID)
+		}
+	}
+	priorityIDs := make(map[string]bool, len(p.priority))
+	for accountID := range p.priority {
+		priorityIDs[accountID] = true
+	}
+	p.mu.Unlock()
+	priorityCount := 0
+	for accountID := range priorityIDs {
+		if eligibleIDs[accountID] {
+			priorityCount++
+		}
+	}
+	maxTarget := size
+	if priorityCount > 0 {
+		maxTarget = size + 3
+	}
+
+	target := make([]AccountView, 0, maxTarget)
 	selected := map[string]bool{}
 	for _, account := range accounts {
-		if len(target) >= size {
+		if len(target) >= maxTarget {
 			break
+		}
+		if !priorityIDs[account.ID] || !eligibleIDs[account.ID] {
+			continue
+		}
+		target = append(target, account)
+		selected[account.ID] = true
+	}
+	for _, account := range accounts {
+		if len(target) >= maxTarget {
+			break
+		}
+		if selected[account.ID] {
+			continue
 		}
 		if _, ok := existing[account.ID]; ok && eligibleIDs[account.ID] {
 			target = append(target, account)
