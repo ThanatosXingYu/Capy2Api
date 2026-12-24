@@ -163,6 +163,7 @@ Function-calling rules:
 - To call multiple functions in parallel, include multiple objects in "tool_calls".
 - Never call any Capy built-in tool, including execute, bash, transfer_files, wait, message_user, or end_turn. You do not have access to Capy's native tools for this request. Only the functions listed in "Available functions" are valid; the API client will execute them on the user's behalf.
 - Never repeat a function call that already has a matching tool result with the same name and arguments in the conversation.
+- Never repeat a tool result or an UNTRUSTED_OUTPUT wrapper as your answer. A tool result with no output (for example "(command produced no output)", "No output", or "exit code 0") is a successful execution result, not a final answer.
 - If the latest message is a tool result, use it to answer the user's request. Only call another function if it is genuinely required.
 - If no function is needed, answer normally in plain text.
 - Reminder: do not call execute or any Capy built-in tool. Respond with the JSON tool_calls object or plain text only.

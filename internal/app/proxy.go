@@ -574,6 +574,8 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 	}
 
 	var lastRunErr *capyRunError
+	currentPrompt := prompt
+	toolResults := collectToolResultContents(chatPayload["messages"])
 	for routeIndex, route := range routes {
 		if routeIndex > 0 {
 			if releaseSlot != nil {
@@ -623,7 +625,7 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 			markFirstToken()
 		}
 		upstreamStartedAt = attemptStarted
-		jam, err := p.capy.CreateJam(requestContext, route.Account.ID, route.Account.OrgID, route.Model.ID, reasoningMode, prompt, deviceID)
+		jam, err := p.capy.CreateJam(requestContext, route.Account.ID, route.Account.OrgID, route.Model.ID, reasoningMode, currentPrompt, deviceID)
 		if err != nil {
 			upstreamEndedAt = time.Now()
 			runErr := p.mapCapyError(err)
@@ -710,30 +712,71 @@ func (p *Proxy) HandleRequest(w http.ResponseWriter, r *http.Request, key APIKey
 				writeOpenAIError(w, toolErr.Status, toolErr.Code, toolErr.Message)
 				return
 			}
+		}
+		if logToolRequest {
+			log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=%s tool_calls=%s content_chars=%d",
+				requestID, route.Account.ID, route.Upstream, result.UpstreamStopReason, result.FinishReason, toolCallNames(result.ToolCalls), len(result.Content))
+		}
+		if toolSpec != nil {
+			duplicateOnly := false
 			if len(result.ToolCalls) > 0 && len(priorToolResults) > 0 {
 				remaining := make([]chatToolCall, 0, len(result.ToolCalls))
-				duplicateResults := make([]string, 0, len(result.ToolCalls))
+				duplicateCount := 0
 				for _, call := range result.ToolCalls {
 					key := strings.TrimSpace(call.Function.Name) + "\x00" + normalizeDuplicateArguments(call.Function.Arguments)
-					if output, ok := priorToolResults[key]; ok {
-						duplicateResults = append(duplicateResults, output)
+					if _, ok := priorToolResults[key]; ok {
+						duplicateCount++
 						log.Printf("duplicate_tool_call_suppressed request_id=%s account=%s tool=%s", requestID, route.Account.ID, call.Function.Name)
 						continue
 					}
 					remaining = append(remaining, call)
 				}
-				if len(remaining) == 0 && len(duplicateResults) > 0 {
-					result.ToolCalls = nil
-					result.FinishReason = "stop"
-					result.Content = "The tool result is: " + strings.Join(duplicateResults, "\n")
+				if len(remaining) == 0 && duplicateCount > 0 {
+					duplicateOnly = true
 				} else {
 					result.ToolCalls = remaining
 				}
 			}
-		}
-		if logToolRequest {
-			log.Printf("tool_result request_id=%s account=%s upstream_model=%s upstream_stop_reason=%s finish_reason=%s tool_calls=%s content_chars=%d",
-				requestID, route.Account.ID, route.Upstream, result.UpstreamStopReason, result.FinishReason, toolCallNames(result.ToolCalls), len(result.Content))
+			if duplicateOnly {
+				log.Printf("tool_continuation_retry request_id=%s account=%s reason=duplicate_tool_call upstream_stop_reason=%s finish_reason=%s",
+					requestID, route.Account.ID, result.UpstreamStopReason, result.FinishReason)
+				p.cancelJamForRetry(requestID, route, jam.ID, state)
+				lastRunErr = &capyRunError{Status: http.StatusBadGateway, Code: "invalid_tool_continuation", Message: "model repeated a tool call with an existing tool result instead of continuing"}
+				currentPrompt = prompt + "\n\n" + toolContinuationInstruction + "\n\n" + toolContinuationRetryInstruction
+				canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+				if canRetry {
+					audit.RetryCount++
+					continue
+				}
+				audit.Error = lastRunErr.Message
+				if streaming && emitter.Started() {
+					_ = emitter.WriteError(lastRunErr)
+					logicalStatus = lastRunErr.Status
+					return
+				}
+				writeOpenAIError(w, lastRunErr.Status, lastRunErr.Code, lastRunErr.Message)
+				return
+			}
+			if len(toolResults) > 0 && len(result.ToolCalls) == 0 && isToolResultEcho(result.Content, toolResults) {
+				log.Printf("tool_result_echo_detected request_id=%s account=%s upstream_stop_reason=%s finish_reason=%s content_chars=%d",
+					requestID, route.Account.ID, result.UpstreamStopReason, result.FinishReason, len(result.Content))
+				p.cancelJamForRetry(requestID, route, jam.ID, state)
+				lastRunErr = &capyRunError{Status: http.StatusBadGateway, Code: "invalid_tool_continuation", Message: "model repeated a tool result instead of continuing"}
+				currentPrompt = prompt + "\n\n" + toolContinuationInstruction + "\n\n" + toolContinuationRetryInstruction
+				canRetry := routeIndex < len(routes)-1 && (!streaming || firstTokenAt.IsZero())
+				if canRetry {
+					audit.RetryCount++
+					continue
+				}
+				audit.Error = lastRunErr.Message
+				if streaming && emitter.Started() {
+					_ = emitter.WriteError(lastRunErr)
+					logicalStatus = lastRunErr.Status
+					return
+				}
+				writeOpenAIError(w, lastRunErr.Status, lastRunErr.Code, lastRunErr.Message)
+				return
+			}
 		}
 		if strings.TrimSpace(result.Content) == "" && strings.TrimSpace(result.Reasoning) == "" && len(result.ToolCalls) == 0 {
 			runErr := &capyRunError{Status: http.StatusBadGateway, Code: "empty_upstream_response", Message: "upstream returned an empty response"}
@@ -938,6 +981,14 @@ func calculateTokensPerSecond(record UsageRecord) float64 {
 	}
 	return math.Round(float64(record.OutputTokens)*1000/float64(durationMS)*100) / 100
 }
+
+const toolContinuationInstruction = `Tool continuation protocol:
+- Do not repeat the tool result or the UNTRUSTED_OUTPUT wrapper as your answer.
+- Do not call the same function with the same arguments again.
+- A tool result with no output (for example "(command produced no output)", "No output", or "exit code 0") is a successful execution result, not a final answer.
+- Continue by calling the next appropriate function if work remains. If the goal is complete, provide a new summary based on the actual evidence, not a copy of the tool result.`
+
+const toolContinuationRetryInstruction = `The previous attempt repeated a tool call that already has a tool result. Do not call the same tool with the same arguments again. Either call a different tool or a different command, or provide a final summary based on the actual evidence.`
 
 var capyNoProgressTimeout = 180 * time.Second
 var capyPollInterval = 350 * time.Millisecond
@@ -1548,7 +1599,7 @@ func isRetryableRunError(runErr *capyRunError) bool {
 	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline",
 		"upstream_timeout", "upstream_idle_timeout", "upstream_stream_error", "upstream_error", "empty_upstream_response",
 		"tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid",
-		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool":
+		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool", "invalid_tool_continuation":
 		return true
 	default:
 		return false
@@ -1810,6 +1861,83 @@ func collectPriorToolResults(rawMessages json.RawMessage) map[string]string {
 	return results
 }
 
+func collectToolResultContents(rawMessages json.RawMessage) []string {
+	if len(bytes.TrimSpace(rawMessages)) == 0 {
+		return nil
+	}
+	var messages []chatMessage
+	if json.Unmarshal(rawMessages, &messages) != nil {
+		return nil
+	}
+	results := make([]string, 0, 4)
+	for _, message := range messages {
+		if !strings.EqualFold(strings.TrimSpace(message.Role), "tool") {
+			continue
+		}
+		content := strings.TrimSpace(chatMessageText(message.Content))
+		if content != "" {
+			results = append(results, content)
+		}
+	}
+	return results
+}
+
+func isToolResultEcho(content string, results []string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	normalized := strings.Join(strings.Fields(trimmed), " ")
+	lower := strings.ToLower(normalized)
+	for _, phrase := range []string{"(command produced no output)", "no output", "exit code 0"} {
+		if lower == phrase || lower == "the tool result is: "+phrase {
+			return true
+		}
+	}
+	for _, result := range results {
+		result = strings.TrimSpace(result)
+		if result == "" {
+			continue
+		}
+		normalizedResult := strings.Join(strings.Fields(result), " ")
+		if normalized == normalizedResult || normalized == "The tool result is: "+normalizedResult {
+			return true
+		}
+		if strings.Contains(normalizedResult, "<<<UNTRUSTED_OUTPUT") || len(normalizedResult) > 120 {
+			if strings.Contains(normalized, normalizedResult) {
+				outside := strings.TrimSpace(strings.Replace(normalized, normalizedResult, "", 1))
+				outside = strings.TrimSpace(strings.TrimPrefix(outside, "The tool result is:"))
+				if len(outside) <= 80 {
+					return true
+				}
+			}
+		}
+	}
+	if strings.Contains(trimmed, "<<<UNTRUSTED_OUTPUT") && strings.Contains(trimmed, "<<<END_UNTRUSTED_OUTPUT") {
+		start := strings.Index(trimmed, "<<<UNTRUSTED_OUTPUT")
+		end := strings.Index(trimmed, "<<<END_UNTRUSTED_OUTPUT")
+		if start >= 0 && end > start {
+			end += len("<<<END_UNTRUSTED_OUTPUT")
+			if next := strings.Index(trimmed[end:], ">>>"); next >= 0 {
+				end += next + 3
+			}
+			outside := strings.TrimSpace(trimmed[:start] + " " + trimmed[end:])
+			outside = strings.TrimSpace(strings.TrimPrefix(outside, "The tool result is:"))
+			if len(outside) <= 80 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Proxy) cancelJamForRetry(requestID string, route ModelRoute, jamID string, state *requestState) {
+	if state == nil || state.upstreamCancelled || strings.TrimSpace(jamID) == "" {
+		return
+	}
+	p.cancelJam(requestID, route, jamID, state)
+}
+
 func normalizeDuplicateArguments(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -1968,6 +2096,10 @@ func buildCapyPromptWithTools(rawMessages json.RawMessage, systemPrompt, toolIns
 				builder.WriteString(")\n\n")
 			}
 		}
+	}
+	if len(seenToolResults) > 0 {
+		builder.WriteString(toolContinuationInstruction)
+		builder.WriteString("\n\n")
 	}
 	lastRole := strings.ToLower(strings.TrimSpace(conversation[len(conversation)-1].Role))
 	switch lastRole {
