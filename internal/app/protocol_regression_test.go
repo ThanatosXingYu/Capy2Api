@@ -115,6 +115,11 @@ func TestNativeTransferFilesVerifyCopyAndInvalid(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), `"type":"function_call"`) {
 		t.Fatalf("invalid transfer_files must not send Bash to client: %s", recorder.Body.String())
 	}
+	account := env.store.Accounts()[0]
+	snapshot := env.proxy.Health().AccountSnapshot(account.ID)
+	if snapshot.Failure != 1 {
+		t.Fatalf("invalid conversion retries should record one failure per request: %+v", snapshot)
+	}
 }
 
 func TestNativeTransferFilesVerifyNoTestELoop50(t *testing.T) {
@@ -306,7 +311,7 @@ func TestBuiltinExecuteUnprovidedAndRecoverable(t *testing.T) {
 	if strings.Contains(recorder.Body.String(), `"type":"function_call"`) || strings.Contains(recorder.Body.String(), `"type":"function_call"`) {
 		t.Fatalf("recoverable execute leaked a tool call: %s", recorder.Body.String())
 	}
-	if !strings.Contains(logs.String(), "native_tool_use_conversion_failed") || !strings.Contains(logs.String(), "tool=execute") {
+	if !strings.Contains(logs.String(), "native_tool_arguments_invalid") || !strings.Contains(logs.String(), "tool=execute") || !strings.Contains(logs.String(), "reason=conversion_failed") {
 		t.Fatalf("missing execute conversion failure log: %s", logs.String())
 	}
 }
@@ -473,5 +478,55 @@ func TestModelAndDeviceErrorsIsolateBadAccountAcross50Requests(t *testing.T) {
 				t.Fatalf("bad account was not isolated: user_1 jams=%d user_2 jams=%d", firstJams, secondJams)
 			}
 		})
+	}
+}
+
+func TestDuplicateReadOnlyTransferFilesVerifyReturnsExistingResult(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	account := env.importAccountWithCookie("test-cookie")
+	env.setEventMode("native_transfer_verify")
+	tools := []map[string]any{bashToolMap()}
+	command := `if [ -e '/tmp/a'; then echo 'exists: /tmp/a'; else echo 'not exists: /tmp/a'; fi`
+	priorArgs := string(mustStressJSON(map[string]any{"command": command}))
+	input := []any{
+		map[string]any{"role": "user", "content": "verify /tmp/a"},
+		map[string]any{"type": "function_call", "call_id": "call_1", "name": "Bash", "arguments": priorArgs},
+		map[string]any{"type": "function_call_output", "call_id": "call_1", "output": "exists: /tmp/a"},
+		map[string]any{"role": "user", "content": "continue"},
+	}
+	body := stressResponsesBody(testAdsModel, tools, input, false, "auto")
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	responseBody := recorder.Body.String()
+	if !strings.Contains(responseBody, "exists: /tmp/a") {
+		t.Fatalf("read-only duplicate final missing existing result: %s", responseBody)
+	}
+	if strings.Contains(responseBody, `"type":"function_call"`) || strings.Contains(responseBody, "test -e") {
+		t.Fatalf("read-only duplicate final must not resend Bash: %s", responseBody)
+	}
+	snapshot := env.proxy.Health().AccountSnapshot(account.ID)
+	if snapshot.Failure != 0 || snapshot.ProtocolError != 0 {
+		t.Fatalf("read-only duplicate should not count as account failure: %+v", snapshot)
+	}
+}
+
+func TestNativeExecutePlainCodeMapsToBash(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{{
+		Name:       "Bash",
+		Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command"]}`),
+	}}}
+	block := capyBlock{ToolName: "execute", Args: json.RawMessage(`{"code":"ls -la /tmp","description":"list /tmp"}`)}
+	call, ok := nativeToolCallToClientCall(block, spec)
+	if !ok || call.Function.Name != "Bash" {
+		t.Fatalf("execute plain code conversion = %+v, ok=%v", call, ok)
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+		t.Fatalf("decode args: %v", err)
+	}
+	if args["command"] != "ls -la /tmp" || args["description"] != "list /tmp" {
+		t.Fatalf("execute plain code args = %+v", args)
 	}
 }

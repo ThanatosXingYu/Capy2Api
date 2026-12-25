@@ -183,7 +183,7 @@ func (t *AccountHealthTracker) RecordFailure(accountID, code string, firstByteMS
 	if firstByteMS > 0 {
 		state.firstBytes = appendBoundedFloat(state.firstBytes, firstByteMS, accountHealthWindow)
 	}
-	if accountDynamicConcurrency && state.limit > accountMinConcurrency {
+	if accountDynamicConcurrency && state.limit > accountMinConcurrency && !protocol {
 		state.limit--
 	}
 	update := AccountHealthUpdate{Limit: state.limit, ConsecutiveFailures: state.consecutiveFailures}

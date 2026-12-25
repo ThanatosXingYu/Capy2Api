@@ -868,6 +868,15 @@ func nativeExecuteBashArguments(raw json.RawMessage) (map[string]any, bool) {
 		}
 	}
 	if command == "" {
+		trimmed := strings.TrimSpace(args.Code)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "{") && !strings.Contains(trimmed, "tools.") &&
+			!strings.HasPrefix(trimmed, "const ") && !strings.HasPrefix(trimmed, "let ") &&
+			!strings.HasPrefix(trimmed, "var ") && !strings.HasPrefix(trimmed, "await ") &&
+			!strings.HasPrefix(trimmed, "return ") {
+			command = trimmed
+		}
+	}
+	if command == "" {
 		return nil, false
 	}
 	out := map[string]any{"command": command}
