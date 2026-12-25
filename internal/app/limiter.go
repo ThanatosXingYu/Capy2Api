@@ -56,6 +56,11 @@ func applyConcurrencyEnv() {
 			queueTimeout = time.Duration(parsed) * time.Millisecond
 		}
 	}
+	if value := strings.TrimSpace(os.Getenv("CAPY2API_NO_PROGRESS_TIMEOUT_MS")); value != "" {
+		if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
+			capyNoProgressTimeout = time.Duration(parsed) * time.Millisecond
+		}
+	}
 	if value := strings.TrimSpace(os.Getenv("CAPY2API_ACCOUNT_FAILURE_THRESHOLD")); value != "" {
 		if parsed, err := strconv.Atoi(value); err == nil && parsed > 0 {
 			accountFailureThreshold = parsed
@@ -164,6 +169,14 @@ func (l *RequestLimiter) TryAcquire(accountID string) (func(), bool) {
 }
 
 func (l *RequestLimiter) Acquire(ctx context.Context, requestID, accountID string) (func(), error) {
+	return l.acquire(ctx, requestID, accountID, false)
+}
+
+func (l *RequestLimiter) AcquireContinuation(ctx context.Context, requestID, accountID string) (func(), error) {
+	return l.acquire(ctx, requestID, accountID, true)
+}
+
+func (l *RequestLimiter) acquire(ctx context.Context, requestID, accountID string, ignoreHealth bool) (func(), error) {
 	if l == nil {
 		return func() {}, nil
 	}
@@ -172,7 +185,7 @@ func (l *RequestLimiter) Acquire(ctx context.Context, requestID, accountID strin
 	waiting := false
 	for {
 		l.mu.Lock()
-		if !l.accountAllowed(accountID) {
+		if !ignoreHealth && !l.accountAllowed(accountID) {
 			l.mu.Unlock()
 			return nil, errAccountUnavailable
 		}

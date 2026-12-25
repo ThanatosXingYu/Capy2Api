@@ -21,23 +21,28 @@ var (
 )
 
 type AccountHealthSnapshot struct {
-	AccountID           string     `json:"account_id"`
-	Success             int64      `json:"success"`
-	Failure             int64      `json:"failure"`
-	Timeout             int64      `json:"timeout"`
-	ProtocolError       int64      `json:"protocol_error"`
-	ConsecutiveFailures int        `json:"consecutive_failures"`
-	SuccessRate         float64    `json:"success_rate"`
-	AvgFirstByteMS      float64    `json:"avg_first_byte_ms"`
-	AvgLatencyMS        float64    `json:"avg_latency_ms"`
-	P50LatencyMS        float64    `json:"p50_latency_ms"`
-	P95LatencyMS        float64    `json:"p95_latency_ms"`
-	ConcurrencyLimit    int        `json:"concurrency_limit"`
-	CooldownUntil       *time.Time `json:"cooldown_until,omitempty"`
-	LastError           string     `json:"last_error,omitempty"`
-	LastSuccessAt       *time.Time `json:"last_success_at,omitempty"`
-	LastFailureAt       *time.Time `json:"last_failure_at,omitempty"`
-	Disabled            bool       `json:"disabled,omitempty"`
+	AccountID                 string     `json:"account_id"`
+	Success                   int64      `json:"success"`
+	Failure                   int64      `json:"failure"`
+	Timeout                   int64      `json:"timeout"`
+	ProtocolError             int64      `json:"protocol_error"`
+	ConsecutiveFailures       int        `json:"consecutive_failures"`
+	ConsecutiveTimeouts       int        `json:"consecutive_timeouts"`
+	ConsecutiveProtocolErrors int        `json:"consecutive_protocol_errors"`
+	SuccessRate               float64    `json:"success_rate"`
+	ErrorRate                 float64    `json:"error_rate"`
+	AvgFirstByteMS            float64    `json:"avg_first_byte_ms"`
+	AvgLatencyMS              float64    `json:"avg_latency_ms"`
+	P50LatencyMS              float64    `json:"p50_latency_ms"`
+	P95LatencyMS              float64    `json:"p95_latency_ms"`
+	P99LatencyMS              float64    `json:"p99_latency_ms"`
+	MaxLatencyMS              float64    `json:"max_latency_ms"`
+	ConcurrencyLimit          int        `json:"concurrency_limit"`
+	CooldownUntil             *time.Time `json:"cooldown_until,omitempty"`
+	LastError                 string     `json:"last_error,omitempty"`
+	LastSuccessAt             *time.Time `json:"last_success_at,omitempty"`
+	LastFailureAt             *time.Time `json:"last_failure_at,omitempty"`
+	Disabled                  bool       `json:"disabled,omitempty"`
 }
 
 type AccountHealthUpdate struct {
@@ -49,21 +54,23 @@ type AccountHealthUpdate struct {
 }
 
 type accountHealthState struct {
-	success              int64
-	failure              int64
-	timeout              int64
-	protocolError        int64
-	consecutiveFailures  int
-	consecutiveSuccesses int
-	limit                int
-	cooldownUntil        time.Time
-	lastError            string
-	lastSuccessAt        time.Time
-	lastFailureAt        time.Time
-	latencies            []float64
-	firstBytes           []float64
-	outcomes             []bool
-	disabled             bool
+	success                   int64
+	failure                   int64
+	timeout                   int64
+	protocolError             int64
+	consecutiveFailures       int
+	consecutiveSuccesses      int
+	consecutiveTimeouts       int
+	consecutiveProtocolErrors int
+	limit                     int
+	cooldownUntil             time.Time
+	lastError                 string
+	lastSuccessAt             time.Time
+	lastFailureAt             time.Time
+	latencies                 []float64
+	firstBytes                []float64
+	outcomes                  []bool
+	disabled                  bool
 }
 
 type AccountHealthTracker struct {
@@ -121,6 +128,8 @@ func (t *AccountHealthTracker) RecordSuccess(accountID string, firstByteMS, late
 	now := time.Now()
 	state.success++
 	state.consecutiveFailures = 0
+	state.consecutiveTimeouts = 0
+	state.consecutiveProtocolErrors = 0
 	state.consecutiveSuccesses++
 	state.lastError = ""
 	state.lastSuccessAt = now
@@ -155,11 +164,19 @@ func (t *AccountHealthTracker) RecordFailure(accountID, code string, firstByteMS
 	state.consecutiveSuccesses = 0
 	state.lastError = code
 	state.lastFailureAt = now
-	if isTimeoutOutcomeCode(code) {
+	timeout := isTimeoutOutcomeCode(code)
+	protocol := isProtocolOutcomeCode(code)
+	if timeout {
 		state.timeout++
-	}
-	if isProtocolOutcomeCode(code) {
+		state.consecutiveTimeouts++
+		state.consecutiveProtocolErrors = 0
+	} else if protocol {
 		state.protocolError++
+		state.consecutiveProtocolErrors++
+		state.consecutiveTimeouts = 0
+	} else {
+		state.consecutiveTimeouts = 0
+		state.consecutiveProtocolErrors = 0
 	}
 	state.outcomes = appendBoundedBool(state.outcomes, false, accountHealthWindow)
 	state.latencies = appendBoundedFloat(state.latencies, latencyMS, accountHealthWindow)
@@ -250,8 +267,14 @@ func buildAccountHealthSnapshot(accountID string, state *accountHealthState, now
 	snapshot := AccountHealthSnapshot{
 		AccountID: accountID, Success: state.success, Failure: state.failure,
 		Timeout: state.timeout, ProtocolError: state.protocolError,
-		ConsecutiveFailures: state.consecutiveFailures, ConcurrencyLimit: state.limit,
-		LastError: state.lastError, Disabled: state.disabled,
+		ConsecutiveFailures:       state.consecutiveFailures,
+		ConsecutiveTimeouts:       state.consecutiveTimeouts,
+		ConsecutiveProtocolErrors: state.consecutiveProtocolErrors,
+		ConcurrencyLimit:          state.limit,
+		LastError:                 state.lastError, Disabled: state.disabled,
+	}
+	if total := state.success + state.failure; total > 0 {
+		snapshot.ErrorRate = math.Round(float64(state.failure)/float64(total)*10000) / 10000
 	}
 	if len(state.outcomes) > 0 {
 		successes := 0
@@ -271,6 +294,8 @@ func buildAccountHealthSnapshot(accountID string, state *accountHealthState, now
 		sort.Float64s(sorted)
 		snapshot.P50LatencyMS = math.Round(percentileFloat(sorted, 0.50)*100) / 100
 		snapshot.P95LatencyMS = math.Round(percentileFloat(sorted, 0.95)*100) / 100
+		snapshot.P99LatencyMS = math.Round(percentileFloat(sorted, 0.99)*100) / 100
+		snapshot.MaxLatencyMS = math.Round(sorted[len(sorted)-1]*100) / 100
 	}
 	if !state.cooldownUntil.IsZero() && state.cooldownUntil.After(now) {
 		until := state.cooldownUntil
@@ -313,7 +338,9 @@ func isTimeoutOutcomeCode(code string) bool {
 func isProtocolOutcomeCode(code string) bool {
 	switch code {
 	case "tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid",
-		"parallel_tool_calls_disabled", "tool_choice_violation", "empty_upstream_response":
+		"native_tool_arguments_invalid", "parallel_tool_calls_disabled", "tool_choice_violation",
+		"model_called_builtin_tool", "invalid_tool_continuation", "duplicate_tool_call",
+		"tool_use_without_tool_calls", "empty_upstream_response":
 		return true
 	default:
 		return false
@@ -382,10 +409,13 @@ type AccountUsageStats struct {
 	Timeouts           int64   `json:"timeouts"`
 	ProtocolErrors     int64   `json:"protocol_errors"`
 	SuccessRate        float64 `json:"success_rate"`
+	ErrorRate          float64 `json:"error_rate"`
 	AvgFirstByteMS     float64 `json:"avg_first_byte_ms"`
 	AvgLatencyMS       float64 `json:"avg_latency_ms"`
 	P50LatencyMS       float64 `json:"p50_latency_ms"`
 	P95LatencyMS       float64 `json:"p95_latency_ms"`
+	P99LatencyMS       float64 `json:"p99_latency_ms"`
+	MaxLatencyMS       float64 `json:"max_latency_ms"`
 	LastError          string  `json:"last_error,omitempty"`
 }
 
@@ -440,6 +470,7 @@ func accountUsageStats(records []UsageRecord) map[string]AccountUsageStats {
 		completed := stats.Successes + stats.Failures
 		if completed > 0 {
 			stats.SuccessRate = math.Round(float64(stats.Successes)/float64(completed)*10000) / 10000
+			stats.ErrorRate = math.Round(float64(stats.Failures)/float64(completed)*10000) / 10000
 		}
 		if len(entry.firstBytes) > 0 {
 			stats.AvgFirstByteMS = math.Round(averageFloat(entry.firstBytes)*100) / 100
@@ -449,6 +480,8 @@ func accountUsageStats(records []UsageRecord) map[string]AccountUsageStats {
 			sort.Float64s(entry.latencies)
 			stats.P50LatencyMS = math.Round(percentileFloat(entry.latencies, 0.50)*100) / 100
 			stats.P95LatencyMS = math.Round(percentileFloat(entry.latencies, 0.95)*100) / 100
+			stats.P99LatencyMS = math.Round(percentileFloat(entry.latencies, 0.99)*100) / 100
+			stats.MaxLatencyMS = math.Round(entry.latencies[len(entry.latencies)-1]*100) / 100
 		}
 		result[accountID] = stats
 	}

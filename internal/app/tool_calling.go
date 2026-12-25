@@ -1067,7 +1067,12 @@ func convertNativeToolCall(block capyBlock, spec *toolCallingSpec) (nativeToolCa
 	}
 
 	if nativeTool == "transfer_files" {
-		if call, ok := nativeTransferFilesToBash(block, spec); ok {
+		call, handled, convErr := nativeTransferFilesToBash(rawArgs, nativeKeys, spec)
+		if convErr != nil {
+			conversion.Validation = "failed"
+			return conversion, true, convErr
+		}
+		if handled {
 			args, _, _ := decodeNativeToolArguments(json.RawMessage(call.Function.Arguments))
 			converted, convErr := convertNativeArgumentsToClientCall(nativeTool, call.Function.Name, args, spec)
 			if convErr != nil {
@@ -1404,8 +1409,20 @@ func jsonArgumentType(value any) string {
 		return "string"
 	case bool:
 		return "boolean"
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return "integer"
+	case float32:
+		if math.Trunc(float64(typed)) == float64(typed) {
+			return "integer"
+		}
+		return "number"
 	case float64:
 		if math.Trunc(typed) == typed {
+			return "integer"
+		}
+		return "number"
+	case json.Number:
+		if _, err := typed.Int64(); err == nil {
 			return "integer"
 		}
 		return "number"
@@ -1576,54 +1593,165 @@ func newClientToolCall(name string, args map[string]any) chatToolCall {
 	return call
 }
 
-func nativeTransferFilesToBash(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {
+type transferFilesEndpoint struct {
+	Machine string
+	Path    string
+}
+
+func parseTransferFilesEndpoint(value any) (transferFilesEndpoint, bool) {
+	switch typed := value.(type) {
+	case string:
+		path := strings.TrimSpace(typed)
+		if path == "" {
+			return transferFilesEndpoint{}, false
+		}
+		return transferFilesEndpoint{Path: path}, true
+	case map[string]any:
+		endpoint := transferFilesEndpoint{}
+		if machine, ok := typed["machine"].(string); ok {
+			endpoint.Machine = strings.TrimSpace(machine)
+		}
+		if path, ok := typed["path"].(string); ok {
+			endpoint.Path = strings.TrimSpace(path)
+		}
+		if endpoint.Path == "" {
+			for _, key := range []string{"file_path", "file", "source", "destination"} {
+				if path, ok := typed[key].(string); ok && strings.TrimSpace(path) != "" {
+					endpoint.Path = strings.TrimSpace(path)
+					break
+				}
+			}
+		}
+		return endpoint, endpoint.Path != ""
+	case []any:
+		if len(typed) == 1 {
+			return parseTransferFilesEndpoint(typed[0])
+		}
+		return transferFilesEndpoint{}, false
+	default:
+		return transferFilesEndpoint{}, false
+	}
+}
+
+func transferFilesOperation(raw map[string]any) string {
+	for _, key := range []string{"operation", "action", "mode", "op"} {
+		if value, ok := raw[key].(string); ok {
+			if operation := strings.ToLower(strings.TrimSpace(value)); operation != "" {
+				return operation
+			}
+		}
+	}
+	return ""
+}
+
+func nativeTransferFilesToBash(rawArgs map[string]any, nativeKeys []string, spec *toolCallingSpec) (chatToolCall, bool, *nativeToolConversionError) {
 	clientTool := findClientBashTool(spec)
 	if clientTool == "" {
-		return chatToolCall{}, false
+		return chatToolCall{}, false, nil
 	}
-	var args struct {
-		From struct {
-			Machine string `json:"machine"`
-			Path    string `json:"path"`
-		} `json:"from"`
-		To struct {
-			Machine string `json:"machine"`
-			Path    string `json:"path"`
-		} `json:"to"`
+	fromRaw, hasFrom := rawArgs["from"]
+	if !hasFrom {
+		fromRaw, hasFrom = rawArgs["source"]
 	}
-	if err := json.Unmarshal(block.Args, &args); err != nil {
-		return chatToolCall{}, false
+	toRaw, hasTo := rawArgs["to"]
+	if !hasTo {
+		toRaw, hasTo = rawArgs["destination"]
 	}
-	fromPath := strings.TrimSpace(args.From.Path)
-	toPath := strings.TrimSpace(args.To.Path)
-	if fromPath == "" || toPath == "" {
-		return chatToolCall{}, false
+	if !hasFrom || !hasTo {
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Missing:    []string{"from", "to"},
+			Reason:     "transfer_files requires from and to",
+		}
 	}
-	fromMachine := strings.TrimSpace(args.From.Machine)
-	toMachine := strings.TrimSpace(args.To.Machine)
-	if fromMachine != "" && !strings.EqualFold(fromMachine, "primary") {
-		return chatToolCall{}, false
+	from, fromOK := parseTransferFilesEndpoint(fromRaw)
+	to, toOK := parseTransferFilesEndpoint(toRaw)
+	if !fromOK || !toOK {
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "transfer_files requires from.path and to.path",
+		}
 	}
-	if toMachine != "" && !strings.EqualFold(toMachine, "primary") {
-		return chatToolCall{}, false
+	if from.Machine != "" && !strings.EqualFold(from.Machine, "primary") {
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "transfer_files only supports the primary machine",
+		}
 	}
-	command := ""
-	description := ""
-	if fromPath == toPath {
-		command = "test -e " + shellSingleQuote(fromPath)
-		description = "transfer_files: verify " + fromPath + " exists"
-	} else {
-		command = "cp -r " + shellSingleQuote(fromPath) + " " + shellSingleQuote(toPath)
-		description = "transfer_files: copy " + fromPath + " to " + toPath
+	if to.Machine != "" && !strings.EqualFold(to.Machine, "primary") {
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "transfer_files only supports the primary machine",
+		}
 	}
-	encoded, err := json.Marshal(map[string]any{"command": command, "description": description})
-	if err != nil {
-		return chatToolCall{}, false
+	operation := transferFilesOperation(rawArgs)
+	switch operation {
+	case "", "auto":
+		if from.Path == to.Path {
+			operation = "verify"
+		} else {
+			operation = "copy"
+		}
+	case "verify", "exists", "check", "stat":
+		operation = "verify"
+	case "copy", "cp":
+		operation = "copy"
+	case "move", "mv", "rename":
+		operation = "move"
+	default:
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "unsupported transfer_files operation " + strconv.Quote(operation),
+		}
 	}
+	if operation == "verify" {
+		if from.Path != to.Path {
+			return chatToolCall{}, true, &nativeToolConversionError{
+				NativeTool: "transfer_files",
+				ClientTool: clientTool,
+				NativeKeys: nativeKeys,
+				Reason:     "transfer_files verify requires matching from.path and to.path",
+			}
+		}
+		command := "if [ -e " + shellSingleQuote(from.Path) + "; then echo " + shellSingleQuote("exists: "+from.Path) + "; else echo " + shellSingleQuote("not exists: "+from.Path) + "; fi"
+		description := "transfer_files: verify " + from.Path + " exists"
+		return newTransferFilesBashCall(clientTool, command, description), true, nil
+	}
+	if from.Path == to.Path {
+		return chatToolCall{}, true, &nativeToolConversionError{
+			NativeTool: "transfer_files",
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "transfer_files " + operation + " requires different from.path and to.path",
+		}
+	}
+	verb := "cp -r"
+	label := "copied"
+	if operation == "move" {
+		verb = "mv"
+		label = "moved"
+	}
+	command := "if [ -e " + shellSingleQuote(from.Path) + " ]; then " + verb + " " + shellSingleQuote(from.Path) + " " + shellSingleQuote(to.Path) + " && echo " + shellSingleQuote(label+": "+from.Path+" -> "+to.Path) + "; else echo " + shellSingleQuote("not exists: "+from.Path) + "; fi"
+	description := "transfer_files: " + operation + " " + from.Path + " to " + to.Path
+	return newTransferFilesBashCall(clientTool, command, description), true, nil
+}
+
+func newTransferFilesBashCall(clientTool, command, description string) chatToolCall {
+	encoded, _ := json.Marshal(map[string]any{"command": command, "description": description})
 	call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
 	call.Function.Name = clientTool
 	call.Function.Arguments = string(encoded)
-	return call, true
+	return call
 }
 
 func shellSingleQuote(value string) string {

@@ -253,9 +253,9 @@ func TestNativeToolCallDirectClientTool(t *testing.T) {
 	}
 }
 
-func TestBuiltinToolErrorNotHealthFailure(t *testing.T) {
-	if isAccountHealthFailureCode("model_called_builtin_tool") {
-		t.Fatal("model_called_builtin_tool must not cool down an account")
+func TestBuiltinToolErrorCountsAsHealthFailure(t *testing.T) {
+	if !isAccountHealthFailureCode("model_called_builtin_tool") {
+		t.Fatal("model_called_builtin_tool should count toward account health")
 	}
 	if !isRetryableRunError(&capyRunError{Code: "model_called_builtin_tool"}) {
 		t.Fatal("model_called_builtin_tool should be retryable")
@@ -264,12 +264,12 @@ func TestBuiltinToolErrorNotHealthFailure(t *testing.T) {
 	account := env.importAccountWithCookie("test-cookie")
 	env.proxy.recordAccountFailure(account.ID, "model_called_builtin_tool", 0, 100)
 	env.proxy.recordAccountFailure(account.ID, "model_called_builtin_tool", 0, 100)
-	if !env.proxy.Health().Allow(account.ID) {
-		t.Fatal("built-in tool model error should not put account in cooldown")
+	if env.proxy.Health().Allow(account.ID) {
+		t.Fatal("repeated built-in tool protocol errors should put account in cooldown")
 	}
 	snapshot := env.proxy.Health().AccountSnapshot(account.ID)
-	if snapshot.Failure != 0 {
-		t.Fatalf("health failure = %d, want 0", snapshot.Failure)
+	if snapshot.Failure != 2 || snapshot.ProtocolError != 2 {
+		t.Fatalf("health snapshot = %+v, want 2 failures and 2 protocol errors", snapshot)
 	}
 }
 
@@ -338,29 +338,53 @@ return ids.map((id, i) => ({ id }));`
 
 func TestNativeTransferFilesConvertsToBash(t *testing.T) {
 	spec := &toolCallingSpec{Tools: []chatToolDefinition{{Name: "Bash"}}}
-	block := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/app/data/tasks/92/i70080/main.dart.js"},"to":{"machine":"primary","path":"/app/data/tasks/92/i70094/main.dart.js"}}`)}
-	calls, ok := nativeToolCallToClientCalls(block, spec)
+	copyBlock := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/app/data/tasks/92/i70080/main.dart.js"},"to":{"machine":"primary","path":"/app/data/tasks/92/i70094/main.dart.js"}}`)}
+	calls, ok := nativeToolCallToClientCalls(copyBlock, spec)
 	if !ok || len(calls) != 1 || calls[0].Function.Name != "Bash" {
-		t.Fatalf("calls = %+v, ok = %v", calls, ok)
+		t.Fatalf("copy calls = %+v, ok = %v", calls, ok)
 	}
 	var args map[string]any
 	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
-		t.Fatalf("bash args: %v", err)
+		t.Fatalf("copy bash args: %v", err)
 	}
 	command, _ := args["command"].(string)
-	if !strings.Contains(command, "cp -r") || !strings.Contains(command, "/app/data/tasks/92/i70080/main.dart.js") {
-		t.Fatalf("command = %q", command)
+	if !strings.Contains(command, "cp -r") || !strings.Contains(command, "echo 'copied:") || !strings.Contains(command, "/app/data/tasks/92/i70080/main.dart.js") {
+		t.Fatalf("copy command = %q", command)
 	}
-	same := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/tmp/a"},"to":{"machine":"primary","path":"/tmp/a"}}`)}
-	calls, ok = nativeToolCallToClientCalls(same, spec)
+
+	verifyBlock := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/tmp/a"},"to":{"machine":"primary","path":"/tmp/a"}}`)}
+	calls, ok = nativeToolCallToClientCalls(verifyBlock, spec)
 	if !ok || len(calls) != 1 {
-		t.Fatalf("same-path calls = %+v, ok = %v", calls, ok)
+		t.Fatalf("verify calls = %+v, ok = %v", calls, ok)
 	}
 	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
-		t.Fatalf("same-path args: %v", err)
+		t.Fatalf("verify args: %v", err)
 	}
-	if command, _ := args["command"].(string); !strings.HasPrefix(command, "test -e ") {
-		t.Fatalf("same-path command = %q", command)
+	command, _ = args["command"].(string)
+	if strings.HasPrefix(command, "test -e ") || !strings.Contains(command, "echo 'exists: /tmp/a'") || !strings.Contains(command, "echo 'not exists: /tmp/a'") {
+		t.Fatalf("verify command = %q, want explicit exists/not exists output", command)
+	}
+
+	moveBlock := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary","path":"/tmp/a"},"to":{"machine":"primary","path":"/tmp/b"},"operation":"move"}`)}
+	calls, ok = nativeToolCallToClientCalls(moveBlock, spec)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("move calls = %+v, ok = %v", calls, ok)
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("move args: %v", err)
+	}
+	command, _ = args["command"].(string)
+	if !strings.Contains(command, "mv ") || !strings.Contains(command, "echo 'moved:") {
+		t.Fatalf("move command = %q", command)
+	}
+
+	invalidBlock := capyBlock{ToolName: "transfer_files", Args: json.RawMessage(`{"from":{"machine":"primary"},"to":{"machine":"primary"}}`)}
+	conversion, handled, convErr := convertNativeToolCall(invalidBlock, spec)
+	if !handled || convErr == nil || len(conversion.Calls) != 0 {
+		t.Fatalf("invalid transfer_files conversion = %+v handled=%v err=%v", conversion, handled, convErr)
+	}
+	if !strings.Contains(convErr.Error(), "from.path and to.path") {
+		t.Fatalf("unexpected invalid transfer_files error: %v", convErr)
 	}
 }
 
@@ -390,8 +414,11 @@ func TestIgnorableBuiltinToolReturnsProtocolError(t *testing.T) {
 	if !strings.Contains(writer.Body(), "response.failed") || !strings.Contains(writer.Body(), "model_called_builtin_tool") {
 		t.Fatalf("expected protocol failure for built-in tool:\n%s", writer.Body())
 	}
-	if strings.Contains(writer.Body(), "not available through this API") {
+	if strings.Contains(writer.Body(), "request was completed without calling it") || strings.Contains(writer.Body(), "is not available through this API; the request was completed") {
 		t.Fatalf("built-in tool must not be reported as completed:\n%s", writer.Body())
+	}
+	if !strings.Contains(writer.Body(), "was not executed") {
+		t.Fatalf("built-in tool rejection should state it was not executed:\n%s", writer.Body())
 	}
 }
 
@@ -401,7 +428,7 @@ func TestDuplicateToolCallSuppressed(t *testing.T) {
 	env.setAssistantText(`{"tool_calls":[{"name":"Bash","arguments":{"command":"touch /tmp/capy-marker"}}]}`)
 	body := fmt.Sprintf(`{"model":%q,"input":[{"role":"user","content":"Run touch"},{"type":"function_call","call_id":"call_1","name":"Bash","arguments":"{\"command\":\"touch /tmp/capy-marker\"}"},{"type":"function_call_output","call_id":"call_1","output":"done"},{"role":"user","content":"Now answer."}],"tools":[%s],"tool_choice":"auto","store":false}`, testAdsModel, testBashTool)
 	recorder := env.proxyRequest("/v1/responses", body)
-	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "invalid_tool_continuation") {
+	if recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), "duplicate_tool_call") {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
 	}
 	if strings.Contains(recorder.Body.String(), "The tool result is:") || strings.Contains(recorder.Body.String(), `"type":"function_call"`) {
@@ -768,8 +795,8 @@ func TestNativeReadInvalidArgumentsRetriesNextAccount(t *testing.T) {
 	if !isRetryableRunError(&capyRunError{Code: "native_tool_arguments_invalid"}) {
 		t.Fatal("native_tool_arguments_invalid should be retryable")
 	}
-	if isAccountHealthFailureCode("native_tool_arguments_invalid") {
-		t.Fatal("native_tool_arguments_invalid must not cool down an account")
+	if !isAccountHealthFailureCode("native_tool_arguments_invalid") {
+		t.Fatal("native_tool_arguments_invalid should count toward account health")
 	}
 	env := newFakeCapyEnv(t)
 	first := env.importAccountWithCookie("test-cookie")
@@ -807,8 +834,8 @@ func TestNativeReadInvalidArgumentsRetriesNextAccount(t *testing.T) {
 		t.Fatalf("invalid native arguments leaked to client: %+v", args)
 	}
 	firstHealth := env.proxy.Health().AccountSnapshot(first.ID)
-	if firstHealth.Failure != 0 || firstHealth.ProtocolError != 0 {
-		t.Fatalf("first account health = %+v, want no health failure for native conversion error", firstHealth)
+	if firstHealth.Failure != 1 || firstHealth.ProtocolError != 1 {
+		t.Fatalf("first account health = %+v, want one protocol failure for native conversion error", firstHealth)
 	}
 	secondHealth := env.proxy.Health().AccountSnapshot(second.ID)
 	if secondHealth.Success != 1 {

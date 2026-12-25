@@ -34,6 +34,7 @@ type settingsResponse struct {
 	SystemPrompt             string    `json:"system_prompt"`
 	DefaultSystemPrompt      string    `json:"default_system_prompt"`
 	RequestTimeoutSecs       int       `json:"request_timeout_seconds"`
+	NoProgressTimeoutSecs    int       `json:"no_progress_timeout_seconds"`
 	AuditRetentionDays       int       `json:"audit_retention_days"`
 	AuditDetailRetentionDays int       `json:"audit_detail_retention_days"`
 	PasswordConfigured       bool      `json:"password_configured"`
@@ -62,6 +63,7 @@ type updateSettingsRequest struct {
 	SystemPromptEnabled      *bool   `json:"system_prompt_enabled"`
 	SystemPrompt             *string `json:"system_prompt"`
 	RequestTimeoutSecs       *int    `json:"request_timeout_seconds"`
+	NoProgressTimeoutSecs    *int    `json:"no_progress_timeout_seconds"`
 	AuditRetentionDays       *int    `json:"audit_retention_days"`
 	AuditDetailRetentionDays *int    `json:"audit_detail_retention_days"`
 }
@@ -157,6 +159,9 @@ func handleUpdateSettings(config *ConfigManager) http.HandlerFunc {
 		if request.RequestTimeoutSecs != nil {
 			updated.RequestTimeoutSecs = *request.RequestTimeoutSecs
 		}
+		if request.NoProgressTimeoutSecs != nil {
+			updated.NoProgressTimeoutSecs = *request.NoProgressTimeoutSecs
+		}
 		if request.AuditRetentionDays != nil {
 			updated.AuditRetentionDays = *request.AuditRetentionDays
 		}
@@ -196,9 +201,10 @@ func writeSettingsResponse(w http.ResponseWriter, status int, snapshot ConfigSna
 		DevicePoolEnabled: devicePoolEnabled(snapshot.Config), DevicePoolSize: snapshot.DevicePoolSize, DeviceImage: snapshot.DeviceImage,
 		AuditDebugEnabled:   snapshot.AuditDebugEnabled,
 		SystemPromptEnabled: snapshot.SystemPromptEnabled, SystemPrompt: snapshot.SystemPrompt,
-		DefaultSystemPrompt: defaultSystemPrompt,
-		RequestTimeoutSecs:  snapshot.RequestTimeoutSecs,
-		AuditRetentionDays:  snapshot.AuditRetentionDays, AuditDetailRetentionDays: snapshot.AuditDetailRetentionDays,
+		DefaultSystemPrompt:   defaultSystemPrompt,
+		RequestTimeoutSecs:    snapshot.RequestTimeoutSecs,
+		NoProgressTimeoutSecs: snapshot.NoProgressTimeoutSecs,
+		AuditRetentionDays:    snapshot.AuditRetentionDays, AuditDetailRetentionDays: snapshot.AuditDetailRetentionDays,
 		PasswordConfigured: adminPasswordConfigured(snapshot.AdminPassword), LoadedAt: snapshot.LoadedAt,
 	})
 }

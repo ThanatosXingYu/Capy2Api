@@ -31,6 +31,8 @@ type fakeCapyEnv struct {
 
 	mu                   sync.Mutex
 	jamPayloads          []map[string]any
+	jamCountByUser       map[string]int
+	lastMessageByUser    map[string]string
 	eventMode            string
 	assistantText        string
 	assistantTextByUser  map[string]string
@@ -43,7 +45,10 @@ type fakeCapyEnv struct {
 
 func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 	t.Helper()
-	env := &fakeCapyEnv{t: t, eventMode: "ok", assistantTextByUser: map[string]string{}}
+	env := &fakeCapyEnv{
+		t: t, eventMode: "ok", assistantTextByUser: map[string]string{},
+		jamCountByUser: map[string]int{}, lastMessageByUser: map[string]string{},
+	}
 
 	clerkMux := http.NewServeMux()
 	clerkMux.HandleFunc("/v1/client", func(w http.ResponseWriter, r *http.Request) {
@@ -166,6 +171,11 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		}
 		env.mu.Lock()
 		env.jamPayloads = append(env.jamPayloads, payload)
+		subject := fakeJWTSubject(r)
+		env.jamCountByUser[subject]++
+		if message, ok := payload["message"].(string); ok {
+			env.lastMessageByUser[subject] = message
+		}
 		env.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"id": "jam_1", "status": "idle", "runStatus": "idle"})
 	})
@@ -179,6 +189,7 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 		assistantText := env.assistantText
 		emptyUser1 := env.emptyUser1
 		subject := fakeJWTSubject(r)
+		lastMessage := env.lastMessageByUser[subject]
 		perUserText, hasPerUserText := env.assistantTextByUser[subject]
 		env.mu.Unlock()
 		if mode == "stream_error" {
@@ -190,6 +201,32 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				"id": "evt_1", "jamId": "jam_1", "kind": "message", "state": "promoted",
 				"payload": map[string]any{"message": "hi"}, "createdAt": time.Now().UTC().Format(time.RFC3339Nano),
 			},
+		}
+		appendAssistant := func(blocks []any, stopReason string) {
+			items = append(items, map[string]any{
+				"id": "evt_2", "jamId": "jam_1", "kind": "assistant", "state": "committed",
+				"payload": map[string]any{
+					"blocks": blocks, "stopReason": stopReason,
+					"usage": map[string]any{"inputTokens": 10, "outputTokens": 5, "cacheReadTokens": 0, "reasoningTokens": 0},
+				},
+				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+			})
+		}
+		appendFinal := func(text string) {
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "tool_use", "toolName": "message_user", "args": map[string]any{"state": "final", "text": text}},
+				map[string]any{"id": "b2", "type": "tool_use", "toolName": "end_turn", "args": map[string]any{}},
+			}, "tool_use")
+		}
+		appendNativeTool := func(toolName string, args map[string]any) {
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "tool_use", "toolName": toolName, "args": args},
+			}, "tool_use")
+		}
+		appendDuplicateBash := func() {
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "text", "text": `{"tool_calls":[{"name":"Bash","arguments":{"command":"touch /tmp/capy-marker"}}]}`},
+			}, "tool_use")
 		}
 		switch mode {
 		case "hang":
@@ -246,6 +283,102 @@ func newFakeCapyEnv(t *testing.T) *fakeCapyEnv {
 				},
 				"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
 			})
+		case "native_transfer_verify":
+			appendNativeTool("transfer_files", map[string]any{
+				"from": map[string]any{"machine": "primary", "path": "/tmp/a"},
+				"to":   map[string]any{"machine": "primary", "path": "/tmp/a"},
+			})
+		case "native_transfer_verify_recover":
+			if strings.Contains(lastMessage, "The previous attempt repeated a tool call") {
+				appendFinal("Transfer verification already has a result.")
+				break
+			}
+			appendNativeTool("transfer_files", map[string]any{
+				"from": map[string]any{"machine": "primary", "path": "/tmp/a"},
+				"to":   map[string]any{"machine": "primary", "path": "/tmp/a"},
+			})
+		case "native_transfer_copy":
+			appendNativeTool("transfer_files", map[string]any{
+				"from": map[string]any{"machine": "primary", "path": "/tmp/a"},
+				"to":   map[string]any{"machine": "primary", "path": "/tmp/b"},
+			})
+		case "native_transfer_invalid":
+			appendNativeTool("transfer_files", map[string]any{
+				"from": map[string]any{"machine": "primary"},
+				"to":   map[string]any{"machine": "primary"},
+			})
+		case "duplicate_recover":
+			if strings.Contains(lastMessage, "The previous attempt repeated a tool call") {
+				appendFinal("Recovered after duplicate tool call.")
+				break
+			}
+			appendDuplicateBash()
+		case "duplicate_always":
+			appendDuplicateBash()
+		case "duplicate_bad_user1":
+			if subject == "user_1" {
+				appendDuplicateBash()
+				break
+			}
+			appendFinal("Healthy account completed the request.")
+		case "native_request_decision_recover":
+			if strings.Contains(lastMessage, "The previous attempt called Capy built-in tool request_decision") {
+				appendFinal("Recovered without calling request_decision.")
+				break
+			}
+			appendNativeTool("request_decision", map[string]any{"key": "x", "title": "x", "context": "x"})
+		case "native_report_feedback":
+			appendNativeTool("report_feedback", map[string]any{"title": "x", "body": "x"})
+		case "native_execute":
+			appendNativeTool("execute", map[string]any{"code": `return "noop"`, "description": "No-op placeholder"})
+		case "native_execute_recover":
+			if strings.Contains(lastMessage, "The previous attempt called Capy native tool execute") {
+				appendFinal("Recovered without calling execute.")
+				break
+			}
+			appendNativeTool("execute", map[string]any{"code": `return "noop"`, "description": "No-op placeholder"})
+		case "end_turn_text":
+			text := "Normal end_turn answer."
+			if assistantText != "" {
+				text = assistantText
+			}
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "text", "text": text},
+			}, "end_turn")
+		case "tool_use_without_calls":
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "text", "text": "I will use a tool."},
+			}, "tool_use")
+		case "tool_use_without_calls_recover":
+			if strings.Contains(lastMessage, "stopped for tool use but did not return any tool call") {
+				appendAssistant([]any{
+					map[string]any{"id": "b1", "type": "text", "text": "Recovered with a normal answer."},
+				}, "end_turn")
+				break
+			}
+			appendAssistant([]any{
+				map[string]any{"id": "b1", "type": "text", "text": "I will use a tool."},
+			}, "tool_use")
+		case "model_unavailable_bad_user1":
+			if subject == "user_1" {
+				items = append(items, map[string]any{
+					"id": "evt_2", "jamId": "jam_1", "kind": "error", "state": "failed",
+					"payload":   map[string]any{"code": "model_unavailable", "message": "Model unavailable", "retryable": true},
+					"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+				})
+				break
+			}
+			appendFinal("Healthy account completed the request.")
+		case "device_offline_bad_user1":
+			if subject == "user_1" {
+				items = append(items, map[string]any{
+					"id": "evt_2", "jamId": "jam_1", "kind": "error", "state": "failed",
+					"payload":   map[string]any{"code": "device_offline", "message": "device is offline", "retryable": true},
+					"createdAt": time.Now().UTC().Add(time.Millisecond).Format(time.RFC3339Nano),
+				})
+				break
+			}
+			appendFinal("Healthy account completed the request.")
 		case "native_wait":
 			if fakeJWTSubject(r) == "user_1" {
 				items = append(items, map[string]any{

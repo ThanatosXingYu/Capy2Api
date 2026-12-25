@@ -62,6 +62,7 @@ type Config struct {
 	SystemPromptEnabled      bool   `json:"system_prompt_enabled"`
 	SystemPrompt             string `json:"system_prompt"`
 	RequestTimeoutSecs       int    `json:"request_timeout_seconds"`
+	NoProgressTimeoutSecs    int    `json:"no_progress_timeout_seconds,omitempty"`
 	AuditRetentionDays       int    `json:"audit_retention_days"`
 	AuditDetailRetentionDays int    `json:"audit_detail_retention_days"`
 }
@@ -437,6 +438,9 @@ func validateConfig(config Config) error {
 	}
 	if config.RequestTimeoutSecs < 5 || config.RequestTimeoutSecs > 600 {
 		return errors.New("request_timeout_seconds must be between 5 and 600")
+	}
+	if config.NoProgressTimeoutSecs != 0 && (config.NoProgressTimeoutSecs < 10 || config.NoProgressTimeoutSecs > 1800) {
+		return errors.New("no_progress_timeout_seconds must be between 10 and 1800")
 	}
 	if config.AuditRetentionDays < 1 || config.AuditRetentionDays > maxAuditRetention {
 		return fmt.Errorf("audit_retention_days must be between 1 and %d", maxAuditRetention)
