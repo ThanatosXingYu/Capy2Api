@@ -3,10 +3,13 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -45,6 +48,8 @@ type stressEnv struct {
 	toolCallID      string
 	toolName        string
 	toolArgs        map[string]any
+	nativeToolName  string
+	nativeToolArgs  map[string]any
 	assistantText   string
 	jams            map[string]*stressJam
 	jamSeq          int
@@ -268,6 +273,13 @@ func (e *stressEnv) setToolCall(id, name string, args map[string]any) {
 	e.mu.Unlock()
 }
 
+func (e *stressEnv) setNativeTool(name string, args map[string]any) {
+	e.mu.Lock()
+	e.nativeToolName = name
+	e.nativeToolArgs = args
+	e.mu.Unlock()
+}
+
 func (e *stressEnv) setAssistantText(text string) {
 	e.mu.Lock()
 	e.assistantText = text
@@ -360,6 +372,8 @@ func (e *stressEnv) buildEvents(jamID string, _ map[string]any) []stressEvent {
 	toolCallID := e.toolCallID
 	toolName := e.toolName
 	toolArgs := e.toolArgs
+	nativeToolName := e.nativeToolName
+	nativeToolArgs := e.nativeToolArgs
 	assistantText := e.assistantText
 	e.mu.Unlock()
 
@@ -445,6 +459,18 @@ func (e *stressEnv) buildEvents(jamID string, _ map[string]any) []stressEvent {
 		add(firstDelay+chunkDelay, "assistant", stressAssistantPayload([]any{
 			map[string]any{"id": "b2", "type": "tool_use", "toolName": "end_turn", "args": map[string]any{}},
 		}, "tool_use", 0, 0, 0, 0))
+	case "native_tool":
+		name := nativeToolName
+		if name == "" {
+			name = "read"
+		}
+		args := nativeToolArgs
+		if args == nil {
+			args = map[string]any{"path": "/tmp/example.png"}
+		}
+		add(firstDelay, "assistant", stressAssistantPayload([]any{
+			map[string]any{"id": "b1", "type": "tool_use", "toolName": name, "args": args},
+		}, "tool_use", 100, 20, 0, 5))
 	case "native_bash":
 		add(firstDelay, "assistant", stressAssistantPayload([]any{
 			map[string]any{"id": "b1", "type": "tool_use", "toolName": "bash", "args": map[string]any{"command": "echo hello", "description": "test"}},
@@ -1004,5 +1030,91 @@ func TestStressFSoakStatsConsistent(t *testing.T) {
 	env.mu.Unlock()
 	if activeJams != 0 {
 		t.Fatalf("fake upstream still has %d active jams", activeJams)
+	}
+}
+
+func TestNativeReadConvertsToClientReadFile(t *testing.T) {
+	withStressVars(t, 2*time.Second, 10*time.Millisecond, 50*time.Millisecond, 20*time.Millisecond, 10, 3, 2*time.Second)
+	env := newStressEnv(t)
+	pngPath := filepath.Join(t.TempDir(), "screenshot.png")
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0}
+	if err := os.WriteFile(pngPath, pngBytes, 0o600); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+	tools := []map[string]any{{
+		"type": "function", "name": "Read", "description": "Read a file",
+		"parameters": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"file_path": map[string]any{"type": "string"},
+				"offset":    map[string]any{"type": "number"},
+				"limit":     map[string]any{"type": "number"},
+			},
+			"required": []any{"file_path"},
+		},
+	}}
+	env.setMode("native_tool")
+	env.setNativeTool("read", map[string]any{"path": pngPath})
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	body := stressResponsesBody(testAdsModel, tools, "read the screenshot", false, "auto")
+	writer := env.request(context.Background(), "/v1/responses", body)
+	log.SetOutput(previous)
+	if writer.Status() != http.StatusOK {
+		t.Fatalf("status=%d body=%s", writer.Status(), writer.Body())
+	}
+	var response map[string]any
+	if err := json.Unmarshal([]byte(writer.Body()), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	output, _ := response["output"].([]any)
+	var call map[string]any
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "function_call" && item["name"] == "Read" {
+			call = item
+			break
+		}
+	}
+	if call == nil {
+		t.Fatalf("missing Read function_call in response: %s", writer.Body())
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call["arguments"].(string)), &args); err != nil {
+		t.Fatalf("decode Read arguments: %v", err)
+	}
+	if args["file_path"] != pngPath {
+		t.Fatalf("Read arguments = %+v, want file_path %q", args, pngPath)
+	}
+	if _, exists := args["path"]; exists {
+		t.Fatalf("Read arguments leaked native path key: %+v", args)
+	}
+	data, err := os.ReadFile(args["file_path"].(string))
+	if err != nil || !bytes.HasPrefix(data, []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("client read PNG failed: err=%v data=%x", err, data)
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "native_tool_use_converted") || !strings.Contains(logText, "tool=read") ||
+		!strings.Contains(logText, "native_keys=path") || !strings.Contains(logText, "client_tools=Read") ||
+		!strings.Contains(logText, "client_keys=file_path") || !strings.Contains(logText, "validation=ok") {
+		t.Fatalf("native read conversion log missing fields: %s", logText)
+	}
+	if strings.Contains(logText, pngPath) || strings.Contains(logText, base64.StdEncoding.EncodeToString(pngBytes)) {
+		t.Fatalf("native read conversion log leaked file path or content: %s", logText)
+	}
+
+	env.setMode("text_only")
+	env.setAssistantText("The PNG screenshot was read successfully.")
+	followUp := stressResponsesBody(testAdsModel, tools, []any{
+		map[string]any{"role": "user", "content": "read the screenshot"},
+		map[string]any{"type": "function_call", "call_id": "call_read", "name": "Read", "arguments": string(mustStressJSON(args))},
+		map[string]any{"type": "function_call_output", "call_id": "call_read", "output": base64.StdEncoding.EncodeToString(data)},
+		map[string]any{"role": "user", "content": "summarize"},
+	}, true, "auto")
+	writer = env.request(context.Background(), "/v1/responses", followUp)
+	if writer.Status() != http.StatusOK || !strings.Contains(writer.Body(), "response.completed") || !strings.Contains(writer.Body(), "The PNG screenshot was read successfully.") {
+		t.Fatalf("follow-up status=%d body=%s", writer.Status(), writer.Body())
 	}
 }

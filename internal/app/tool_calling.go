@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -934,66 +936,486 @@ func nativeToolCallToClientCall(block capyBlock, spec *toolCallingSpec) (chatToo
 	return calls[0], true
 }
 
+type nativeToolConversionError struct {
+	NativeTool string
+	ClientTool string
+	NativeKeys []string
+	Missing    []string
+	Reason     string
+}
+
+func (e *nativeToolConversionError) Error() string {
+	if e == nil {
+		return ""
+	}
+	message := "native tool " + e.NativeTool + " arguments could not be converted to client tool " + e.ClientTool
+	if e.Reason != "" {
+		message += ": " + e.Reason
+	}
+	if len(e.Missing) > 0 {
+		quoted := make([]string, 0, len(e.Missing))
+		for _, field := range e.Missing {
+			quoted = append(quoted, strconv.Quote(field))
+		}
+		message += "; missing required property " + strings.Join(quoted, ", ")
+	}
+	if len(e.NativeKeys) > 0 {
+		message += "; native argument keys: " + strings.Join(e.NativeKeys, ", ")
+	}
+	return message
+}
+
+type nativeToolCallConversion struct {
+	Calls       []chatToolCall
+	NativeTool  string
+	NativeKeys  []string
+	ClientTools []string
+	ClientKeys  []string
+	Validation  string
+}
+
+type toolArgumentSchema struct {
+	Properties           map[string]json.RawMessage
+	Required             []string
+	AdditionalProperties *bool
+}
+
 func nativeToolCallToClientCalls(block capyBlock, spec *toolCallingSpec) ([]chatToolCall, bool) {
-	if spec == nil {
+	conversion, handled, convErr := convertNativeToolCall(block, spec)
+	if convErr != nil || !handled || len(conversion.Calls) == 0 {
 		return nil, false
 	}
+	return conversion.Calls, true
+}
+
+func convertNativeToolCall(block capyBlock, spec *toolCallingSpec) (nativeToolCallConversion, bool, *nativeToolConversionError) {
+	if spec == nil {
+		return nativeToolCallConversion{}, false, nil
+	}
 	toolName := strings.TrimSpace(block.ToolName)
-	if clientTool := findClientTool(spec, toolName); clientTool != "" {
-		arguments := "{}"
-		if trimmed := bytes.TrimSpace(block.Args); len(trimmed) > 0 && json.Valid(trimmed) {
-			arguments = string(trimmed)
-		}
-		call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
-		call.Function.Name = clientTool
-		call.Function.Arguments = arguments
-		return []chatToolCall{call}, true
+	if toolName == "" {
+		return nativeToolCallConversion{}, false, nil
 	}
-	if strings.EqualFold(toolName, "wait") {
+	nativeTool := strings.ToLower(toolName)
+	rawArgs, nativeKeys, decodeErr := decodeNativeToolArguments(block.Args)
+	conversion := nativeToolCallConversion{NativeTool: toolName, NativeKeys: nativeKeys}
+	if decodeErr != nil {
+		if clientTool := findClientTool(spec, toolName); clientTool != "" {
+			conversion.Validation = "failed"
+			return conversion, true, &nativeToolConversionError{
+				NativeTool: toolName,
+				ClientTool: clientTool,
+				NativeKeys: nativeKeys,
+				Reason:     "arguments must be a JSON object",
+			}
+		}
+		return conversion, false, nil
+	}
+
+	clientTool := findClientTool(spec, toolName)
+	if clientTool == "" {
+		clientTool = findClientToolAlias(spec, nativeTool)
+	}
+	if clientTool != "" && !(nativeTool == "execute" && isBashClientTool(clientTool)) {
+		args := rawArgs
+		if nativeTool == "execute" {
+			if schema, ok := toolSchemaFor(spec, clientTool); ok && len(schema.Properties) > 0 && !hasSchemaProperty(schema.Properties, "code") {
+				converted, ok := nativeExecuteBashArguments(block.Args)
+				if !ok {
+					conversion.Validation = "failed"
+					return conversion, true, &nativeToolConversionError{
+						NativeTool: toolName,
+						ClientTool: clientTool,
+						NativeKeys: nativeKeys,
+						Reason:     "could not extract a command from execute code",
+					}
+				}
+				args = converted
+			}
+		}
+		call, convErr := convertNativeArgumentsToClientCall(nativeTool, clientTool, args, spec)
+		if convErr != nil {
+			conversion.Validation = "failed"
+			return conversion, true, convErr
+		}
+		fillNativeToolConversion(&conversion, []chatToolCall{call})
+		return conversion, true, nil
+	}
+
+	if nativeTool == "wait" {
 		if call, ok := nativeWaitToClientCall(block, spec); ok {
-			return []chatToolCall{call}, true
+			fillNativeToolConversion(&conversion, []chatToolCall{call})
+			return conversion, true, nil
 		}
 	}
-	if strings.EqualFold(toolName, "execute") {
+
+	if nativeTool == "execute" {
 		var args struct {
 			Code string `json:"code"`
 		}
 		if json.Unmarshal(block.Args, &args) == nil && strings.TrimSpace(args.Code) != "" {
-			if calls := extractJSToolCalls(args.Code, spec); len(calls) > 0 {
-				return calls, true
+			calls, jsErr := extractJSToolCalls(args.Code, spec)
+			if jsErr != nil {
+				conversion.Validation = "failed"
+				return conversion, true, jsErr
+			}
+			if len(calls) > 0 {
+				fillNativeToolConversion(&conversion, calls)
+				return conversion, true, nil
 			}
 		}
 	}
-	if strings.EqualFold(toolName, "transfer_files") {
+
+	if nativeTool == "transfer_files" {
 		if call, ok := nativeTransferFilesToBash(block, spec); ok {
-			return []chatToolCall{call}, true
+			args, _, _ := decodeNativeToolArguments(json.RawMessage(call.Function.Arguments))
+			converted, convErr := convertNativeArgumentsToClientCall(nativeTool, call.Function.Name, args, spec)
+			if convErr != nil {
+				conversion.Validation = "failed"
+				return conversion, true, convErr
+			}
+			fillNativeToolConversion(&conversion, []chatToolCall{converted})
+			return conversion, true, nil
 		}
 	}
-	clientTool := findClientBashTool(spec)
+
+	clientTool = findClientBashTool(spec)
 	if clientTool == "" {
-		return nil, false
+		return conversion, false, nil
 	}
 	var args map[string]any
 	var ok bool
-	switch strings.ToLower(toolName) {
+	switch nativeTool {
 	case "bash":
 		args, ok = nativeBashArguments(block.Args)
 	case "execute":
 		args, ok = nativeExecuteBashArguments(block.Args)
 	default:
-		return nil, false
+		return conversion, false, nil
 	}
 	if !ok {
-		return nil, false
+		conversion.Validation = "failed"
+		return conversion, true, &nativeToolConversionError{
+			NativeTool: toolName,
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Reason:     "could not extract a command from native tool arguments",
+		}
 	}
-	encoded, err := json.Marshal(args)
-	if err != nil {
-		return nil, false
+	call, convErr := convertNativeArgumentsToClientCall(nativeTool, clientTool, args, spec)
+	if convErr != nil {
+		conversion.Validation = "failed"
+		return conversion, true, convErr
 	}
-	call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
-	call.Function.Name = clientTool
-	call.Function.Arguments = string(encoded)
-	return []chatToolCall{call}, true
+	fillNativeToolConversion(&conversion, []chatToolCall{call})
+	return conversion, true, nil
+}
+
+func fillNativeToolConversion(conversion *nativeToolCallConversion, calls []chatToolCall) {
+	conversion.Calls = calls
+	conversion.ClientTools = make([]string, 0, len(calls))
+	keySet := map[string]bool{}
+	keys := make([]string, 0)
+	for _, call := range calls {
+		conversion.ClientTools = append(conversion.ClientTools, call.Function.Name)
+		for _, key := range argumentKeysFromJSON(call.Function.Arguments) {
+			if keySet[key] {
+				continue
+			}
+			keySet[key] = true
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	conversion.ClientKeys = keys
+	conversion.Validation = "ok"
+}
+
+func decodeNativeToolArguments(raw json.RawMessage) (map[string]any, []string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return map[string]any{}, nil, nil
+	}
+	var args map[string]any
+	if err := json.Unmarshal(trimmed, &args); err != nil {
+		return nil, nil, err
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	return args, sortedArgumentKeys(args), nil
+}
+
+func sortedArgumentKeys(args map[string]any) []string {
+	keys := make([]string, 0, len(args))
+	for key := range args {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func argumentKeysFromJSON(arguments string) []string {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return nil
+	}
+	return sortedArgumentKeys(args)
+}
+
+func nativeArgumentKeys(raw json.RawMessage) string {
+	_, keys, err := decodeNativeToolArguments(raw)
+	if err != nil || len(keys) == 0 {
+		return "-"
+	}
+	return strings.Join(keys, ",")
+}
+
+func joinLogKeys(keys []string) string {
+	if len(keys) == 0 {
+		return "-"
+	}
+	return strings.Join(keys, ",")
+}
+
+var nativeToolArgumentAliases = map[string][]string{
+	"file_path":       {"file_path", "path", "filepath", "filePath", "file", "filename", "file_name", "fileName", "target_file", "absolute_path"},
+	"path":            {"path", "file_path", "filepath", "filePath", "file", "filename", "file_name", "fileName", "target_file", "absolute_path"},
+	"content":         {"content", "contents", "text", "data", "body", "new_content"},
+	"old_string":      {"old_string", "old_text", "old_str", "oldString", "oldText", "old", "search", "find", "before"},
+	"new_string":      {"new_string", "new_text", "new_str", "newString", "newText", "new", "replace", "replacement", "after"},
+	"command":         {"command", "cmd", "script", "shell_command", "bash_command"},
+	"cmd":             {"command", "cmd", "script", "shell_command", "bash_command"},
+	"script":          {"command", "cmd", "script", "shell_command", "bash_command"},
+	"code":            {"code", "script", "source"},
+	"description":     {"description", "desc", "summary"},
+	"offset":          {"offset", "start_line", "startLine", "start", "from_line"},
+	"limit":           {"limit", "lines", "count", "max_lines", "maxLines"},
+	"replace_all":     {"replace_all", "replaceAll", "all", "global"},
+	"pattern":         {"pattern", "query", "regex"},
+	"timeout":         {"timeout", "timeout_seconds", "timeoutSeconds", "timeout_ms", "timeoutMs"},
+	"timeout_seconds": {"timeout", "timeout_seconds", "timeoutSeconds", "timeout_ms", "timeoutMs"},
+}
+
+func argumentAliasesFor(property string) []string {
+	if aliases, ok := nativeToolArgumentAliases[property]; ok {
+		return aliases
+	}
+	return []string{property}
+}
+
+var nativeToolAliasCanonical = map[string]string{
+	"read_file": "read", "readfile": "read", "file_read": "read", "view_file": "read", "open_file": "read",
+	"write_file": "write", "writefile": "write", "file_write": "write", "create_file": "write",
+	"edit_file": "edit", "editfile": "edit", "file_edit": "edit", "replace_in_file": "edit", "str_replace": "edit",
+	"list_dir": "ls", "list_directory": "ls", "list_files": "ls",
+	"find_files":   "glob",
+	"search_files": "grep", "ripgrep": "grep",
+	"shell": "bash", "run_command": "bash", "execute_command": "bash",
+	"execute_code": "execute", "run_code": "execute", "code_execute": "execute",
+}
+
+func findClientToolAlias(spec *toolCallingSpec, nativeTool string) string {
+	if spec == nil {
+		return ""
+	}
+	if canonical, ok := nativeToolAliasCanonical[nativeTool]; ok {
+		nativeTool = canonical
+	}
+	aliases := map[string][]string{
+		"read":           {"read", "read_file", "readfile", "file_read", "view_file", "open_file"},
+		"write":          {"write", "write_file", "writefile", "file_write", "create_file"},
+		"edit":           {"edit", "edit_file", "editfile", "file_edit", "replace_in_file", "str_replace"},
+		"ls":             {"ls", "list_dir", "list_directory", "list_files"},
+		"glob":           {"glob", "find_files"},
+		"grep":           {"grep", "search_files", "ripgrep"},
+		"bash":           {"bash", "shell", "run_command", "execute_command"},
+		"execute":        {"execute", "execute_code", "run_code", "code_execute"},
+		"transfer_files": {"transfer_files", "transfer_file"},
+	}
+	for _, alias := range aliases[nativeTool] {
+		if clientTool := findClientTool(spec, alias); clientTool != "" {
+			return clientTool
+		}
+	}
+	return ""
+}
+
+func isBashClientTool(name string) bool {
+	return strings.EqualFold(name, "bash") || strings.EqualFold(name, "shell")
+}
+
+func toolSchemaFor(spec *toolCallingSpec, clientTool string) (toolArgumentSchema, bool) {
+	if spec == nil {
+		return toolArgumentSchema{}, false
+	}
+	for _, tool := range spec.Tools {
+		if !strings.EqualFold(tool.Name, clientTool) {
+			continue
+		}
+		schema := toolArgumentSchema{Properties: map[string]json.RawMessage{}}
+		if len(bytes.TrimSpace(tool.Parameters)) > 0 {
+			var raw struct {
+				Properties           map[string]json.RawMessage `json:"properties"`
+				Required             []string                   `json:"required"`
+				AdditionalProperties json.RawMessage            `json:"additionalProperties"`
+			}
+			if err := json.Unmarshal(tool.Parameters, &raw); err != nil {
+				return toolArgumentSchema{}, false
+			}
+			if raw.Properties != nil {
+				schema.Properties = raw.Properties
+			}
+			schema.Required = raw.Required
+			if trimmed := bytes.TrimSpace(raw.AdditionalProperties); len(trimmed) > 0 {
+				var additional bool
+				if json.Unmarshal(trimmed, &additional) == nil {
+					schema.AdditionalProperties = &additional
+				}
+			}
+		}
+		return schema, true
+	}
+	return toolArgumentSchema{}, false
+}
+
+func convertNativeArgumentsToClientCall(nativeTool, clientTool string, raw map[string]any, spec *toolCallingSpec) (chatToolCall, *nativeToolConversionError) {
+	schema, ok := toolSchemaFor(spec, clientTool)
+	if !ok {
+		return newClientToolCall(clientTool, raw), nil
+	}
+	converted, convErr := convertNativeArguments(nativeTool, clientTool, raw, schema)
+	if convErr != nil {
+		return chatToolCall{}, convErr
+	}
+	return newClientToolCall(clientTool, converted), nil
+}
+
+func convertNativeArguments(nativeTool, clientTool string, raw map[string]any, schema toolArgumentSchema) (map[string]any, *nativeToolConversionError) {
+	nativeKeys := sortedArgumentKeys(raw)
+	out := map[string]any{}
+	used := map[string]bool{}
+	assign := func(property string) bool {
+		if _, exists := out[property]; exists {
+			return true
+		}
+		if value, exists := raw[property]; exists && !used[property] {
+			out[property] = value
+			used[property] = true
+			return true
+		}
+		for _, alias := range argumentAliasesFor(property) {
+			if alias == property {
+				continue
+			}
+			if value, exists := raw[alias]; exists && !used[alias] {
+				out[property] = value
+				used[alias] = true
+				return true
+			}
+		}
+		return false
+	}
+	for _, property := range schema.Required {
+		assign(property)
+	}
+	for property := range schema.Properties {
+		if _, exists := out[property]; exists {
+			continue
+		}
+		assign(property)
+	}
+	if len(schema.Properties) == 0 {
+		for key, value := range raw {
+			out[key] = value
+		}
+	} else if schema.AdditionalProperties != nil && *schema.AdditionalProperties {
+		for key, value := range raw {
+			if used[key] {
+				continue
+			}
+			if _, exists := out[key]; exists {
+				continue
+			}
+			out[key] = value
+		}
+	}
+	missing := make([]string, 0, len(schema.Required))
+	for _, property := range schema.Required {
+		if _, exists := out[property]; !exists {
+			missing = append(missing, property)
+		}
+	}
+	if len(missing) > 0 {
+		return nil, &nativeToolConversionError{
+			NativeTool: nativeTool,
+			ClientTool: clientTool,
+			NativeKeys: nativeKeys,
+			Missing:    missing,
+			Reason:     "required properties are missing",
+		}
+	}
+	for key, value := range out {
+		rawSchema, exists := schema.Properties[key]
+		if !exists {
+			continue
+		}
+		if convErr := validateToolArgumentType(nativeTool, clientTool, nativeKeys, key, value, rawSchema); convErr != nil {
+			return nil, convErr
+		}
+	}
+	return out, nil
+}
+
+func validateToolArgumentType(nativeTool, clientTool string, nativeKeys []string, property string, value any, rawSchema json.RawMessage) *nativeToolConversionError {
+	var schema struct {
+		Type json.RawMessage `json:"type"`
+	}
+	if err := json.Unmarshal(rawSchema, &schema); err != nil || len(bytes.TrimSpace(schema.Type)) == 0 {
+		return nil
+	}
+	allowed := make([]string, 0, 2)
+	if err := json.Unmarshal(schema.Type, &allowed); err != nil {
+		var single string
+		if err := json.Unmarshal(schema.Type, &single); err != nil {
+			return nil
+		}
+		allowed = append(allowed, single)
+	}
+	actual := jsonArgumentType(value)
+	for _, want := range allowed {
+		if want == actual || (want == "number" && actual == "integer") {
+			return nil
+		}
+	}
+	return &nativeToolConversionError{
+		NativeTool: nativeTool,
+		ClientTool: clientTool,
+		NativeKeys: nativeKeys,
+		Reason:     fmt.Sprintf("property %q expects %s but got %s", property, strings.Join(allowed, "/"), actual),
+	}
+}
+
+func jsonArgumentType(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return "string"
+	case bool:
+		return "boolean"
+	case float64:
+		if math.Trunc(typed) == typed {
+			return "integer"
+		}
+		return "number"
+	case []any:
+		return "array"
+	case map[string]any:
+		return "object"
+	default:
+		return "unknown"
+	}
 }
 
 func nativeWaitToClientCall(block capyBlock, spec *toolCallingSpec) (chatToolCall, bool) {
@@ -1134,28 +1556,11 @@ func buildSleepArgs(spec *toolCallingSpec, clientTool string, timeout int) (map[
 }
 
 func toolSchemaProperties(spec *toolCallingSpec, clientTool string) (map[string]json.RawMessage, []string, bool) {
-	if spec == nil {
+	schema, ok := toolSchemaFor(spec, clientTool)
+	if !ok {
 		return nil, nil, false
 	}
-	for _, tool := range spec.Tools {
-		if !strings.EqualFold(tool.Name, clientTool) {
-			continue
-		}
-		var schema struct {
-			Properties map[string]json.RawMessage `json:"properties"`
-			Required   []string                   `json:"required"`
-		}
-		if len(bytes.TrimSpace(tool.Parameters)) > 0 {
-			if err := json.Unmarshal(tool.Parameters, &schema); err != nil {
-				return nil, nil, false
-			}
-		}
-		if schema.Properties == nil {
-			schema.Properties = map[string]json.RawMessage{}
-		}
-		return schema.Properties, schema.Required, true
-	}
-	return nil, nil, false
+	return schema.Properties, schema.Required, true
 }
 
 func hasSchemaProperty(properties map[string]json.RawMessage, name string) bool {
@@ -1225,19 +1630,25 @@ func shellSingleQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
-func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
+func extractJSToolCalls(code string, spec *toolCallingSpec) ([]chatToolCall, *nativeToolConversionError) {
 	calls := make([]chatToolCall, 0, 4)
 	seen := map[string]bool{}
-	addCall := func(name, arguments string) {
-		key := name + "\x00" + arguments
+	var firstErr *nativeToolConversionError
+	addCall := func(nativeTool, clientTool string, args map[string]any) bool {
+		call, convErr := convertNativeArgumentsToClientCall(nativeTool, clientTool, args, spec)
+		if convErr != nil {
+			if firstErr == nil {
+				firstErr = convErr
+			}
+			return false
+		}
+		key := call.Function.Name + "\x00" + call.Function.Arguments
 		if seen[key] {
-			return
+			return true
 		}
 		seen[key] = true
-		call := chatToolCall{ID: "call_" + randomID("native"), Type: "function"}
-		call.Function.Name = name
-		call.Function.Arguments = arguments
 		calls = append(calls, call)
+		return true
 	}
 	vars := collectJSVariables(code)
 	for index := 0; index < len(code); {
@@ -1351,39 +1762,37 @@ func extractJSToolCalls(code string, spec *toolCallingSpec) []chatToolCall {
 			if description, ok := args["description"].(string); ok && strings.TrimSpace(description) != "" {
 				out["description"] = description
 			}
-			encoded, err := json.Marshal(out)
-			if err != nil {
-				continue
-			}
-			addCall(clientTool, string(encoded))
+			addCall(toolName, clientTool, out)
 			continue
 		}
 		clientTool := findClientTool(spec, toolName)
 		if clientTool == "" {
+			clientTool = findClientToolAlias(spec, strings.ToLower(toolName))
+		}
+		if clientTool == "" {
 			continue
 		}
-		arguments := "{}"
-		if argText != "" {
-			value, err := parseJSValueWithVars(argText, vars)
-			if err != nil {
-				if expandMapToolCall(code, start, argText, clientTool, vars, addCall) {
-					continue
-				}
-				continue
-			}
-			object, ok := value.(map[string]any)
-			if !ok {
-				continue
-			}
-			encoded, err := json.Marshal(object)
-			if err != nil {
-				continue
-			}
-			arguments = string(encoded)
+		if argText == "" {
+			addCall(toolName, clientTool, map[string]any{})
+			continue
 		}
-		addCall(clientTool, arguments)
+		value, err := parseJSValueWithVars(argText, vars)
+		if err != nil {
+			if expandMapToolCall(code, start, argText, toolName, clientTool, vars, addCall) {
+				continue
+			}
+			continue
+		}
+		object, ok := value.(map[string]any)
+		if !ok {
+			continue
+		}
+		addCall(toolName, clientTool, object)
 	}
-	return calls
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return calls, nil
 }
 
 func collectJSVariables(code string) map[string]any {
@@ -1457,7 +1866,7 @@ func collectJSVariables(code string) map[string]any {
 	return vars
 }
 
-func expandMapToolCall(code string, callStart int, argText, clientTool string, vars map[string]any, addCall func(string, string)) bool {
+func expandMapToolCall(code string, callStart int, argText, nativeTool, clientTool string, vars map[string]any, addCall func(string, string, map[string]any) bool) bool {
 	mapIndex := strings.LastIndex(code[:callStart], ".map(")
 	if mapIndex < 0 {
 		return false
@@ -1544,12 +1953,9 @@ func expandMapToolCall(code string, callStart int, argText, clientTool string, v
 		if !ok {
 			continue
 		}
-		encoded, err := json.Marshal(object)
-		if err != nil {
-			continue
+		if addCall(nativeTool, clientTool, object) {
+			added = true
 		}
-		addCall(clientTool, string(encoded))
-		added = true
 	}
 	return added
 }

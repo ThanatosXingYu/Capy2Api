@@ -761,3 +761,74 @@ func TestPromptNotesConvertedTransferFiles(t *testing.T) {
 		t.Fatalf("prompt did not explain no-output success:\n%s", prompt)
 	}
 }
+
+const testReadTool = `{"type":"function","name":"Read","description":"Read a file","parameters":{"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["file_path"]}}`
+
+func TestNativeReadInvalidArgumentsRetriesNextAccount(t *testing.T) {
+	if !isRetryableRunError(&capyRunError{Code: "native_tool_arguments_invalid"}) {
+		t.Fatal("native_tool_arguments_invalid should be retryable")
+	}
+	if isAccountHealthFailureCode("native_tool_arguments_invalid") {
+		t.Fatal("native_tool_arguments_invalid must not cool down an account")
+	}
+	env := newFakeCapyEnv(t)
+	first := env.importAccountWithCookie("test-cookie")
+	second := env.importAccountWithCookie("test-cookie-2")
+	env.setEventMode("native_read")
+	body := fmt.Sprintf(`{"model":%q,"input":"Read the screenshot","tools":[%s],"tool_choice":"auto","stream":false,"store":false}`, testAdsModel, testReadTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var response map[string]any
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	output, _ := response["output"].([]any)
+	var call map[string]any
+	for _, raw := range output {
+		item, _ := raw.(map[string]any)
+		if item["type"] == "function_call" && item["name"] == "Read" {
+			call = item
+			break
+		}
+	}
+	if call == nil {
+		t.Fatalf("missing Read function_call in response: %s", recorder.Body.String())
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call["arguments"].(string)), &args); err != nil {
+		t.Fatalf("decode Read arguments: %v", err)
+	}
+	if args["file_path"] != "/app/data/tasks/92/i70080/screenshot.png" {
+		t.Fatalf("Read arguments = %+v", args)
+	}
+	if _, exists := args["foo"]; exists {
+		t.Fatalf("invalid native arguments leaked to client: %+v", args)
+	}
+	firstHealth := env.proxy.Health().AccountSnapshot(first.ID)
+	if firstHealth.Failure != 0 || firstHealth.ProtocolError != 0 {
+		t.Fatalf("first account health = %+v, want no health failure for native conversion error", firstHealth)
+	}
+	secondHealth := env.proxy.Health().AccountSnapshot(second.ID)
+	if secondHealth.Success != 1 {
+		t.Fatalf("second account health = %+v, want one success", secondHealth)
+	}
+}
+
+func TestNativeReadInvalidArgumentsReturnsClearError(t *testing.T) {
+	env := newFakeCapyEnv(t)
+	env.importAccountWithCookie("test-cookie")
+	env.setEventMode("native_read")
+	body := fmt.Sprintf(`{"model":%q,"input":"Read the screenshot","tools":[%s],"tool_choice":"auto","stream":false,"store":false}`, testAdsModel, testReadTool)
+	recorder := env.proxyRequest("/v1/responses", body)
+	if recorder.Code != http.StatusBadGateway || !strings.Contains(recorder.Body.String(), "native_tool_arguments_invalid") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), `missing required property \"file_path\"`) && !strings.Contains(recorder.Body.String(), `missing required property "file_path"`) {
+		t.Fatalf("error missing required property detail: %s", recorder.Body.String())
+	}
+	if strings.Contains(recorder.Body.String(), `"name":"Read"`) {
+		t.Fatalf("invalid native call must not be sent to client: %s", recorder.Body.String())
+	}
+}

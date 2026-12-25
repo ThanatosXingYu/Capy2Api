@@ -1442,14 +1442,22 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 							finalSeen = true
 						default:
 							if toolSpec != nil && strings.TrimSpace(block.ToolName) != "" {
-								if calls, ok := nativeToolCallToClientCalls(block, toolSpec); ok && len(calls) > 0 {
-									convertedNames := make([]string, 0, len(calls))
-									rawCalls := make([]any, 0, len(calls))
-									for _, call := range calls {
+								conversion, handled, convErr := convertNativeToolCall(block, toolSpec)
+								if convErr != nil {
+									log.Printf("native_tool_use_conversion_failed request_id=%s account=%s tool=%s client_tool=%s native_keys=%s missing=%s validation=failed error=%s",
+										requestID, route.Account.ID, block.ToolName, convErr.ClientTool, joinLogKeys(convErr.NativeKeys), joinLogKeys(convErr.Missing), convErr.Error())
+									p.cancelJam(requestID, route, jamID, state)
+									return result, &capyRunError{Status: http.StatusBadGateway, Code: "native_tool_arguments_invalid", Message: convErr.Error(), BuiltinTool: block.ToolName}
+								}
+								if handled && len(conversion.Calls) > 0 {
+									convertedNames := make([]string, 0, len(conversion.Calls))
+									rawCalls := make([]any, 0, len(conversion.Calls))
+									for _, call := range conversion.Calls {
 										convertedNames = append(convertedNames, call.Function.Name)
 										rawCalls = append(rawCalls, map[string]any{"name": call.Function.Name, "arguments": json.RawMessage(call.Function.Arguments)})
 									}
-									log.Printf("native_tool_use_converted request_id=%s account=%s tool=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, strings.Join(convertedNames, ","))
+									log.Printf("native_tool_use_converted request_id=%s account=%s tool=%s native_keys=%s client_tools=%s client_keys=%s validation=%s",
+										requestID, route.Account.ID, block.ToolName, joinLogKeys(conversion.NativeKeys), strings.Join(convertedNames, ","), joinLogKeys(conversion.ClientKeys), conversion.Validation)
 									payload := map[string]any{"tool_calls": rawCalls}
 									if encoded, err := json.Marshal(payload); err == nil {
 										if strings.TrimSpace(result.Content) != "" {
@@ -1466,10 +1474,11 @@ func (p *Proxy) runCapyJam(ctx context.Context, requestID string, route ModelRou
 								for _, tool := range toolSpec.Tools {
 									clientTools = append(clientTools, tool.Name)
 								}
+								nativeKeys := nativeArgumentKeys(block.Args)
 								if isIgnorableBuiltinTool(block.ToolName) {
-									log.Printf("native_tool_use_ignored request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
+									log.Printf("native_tool_use_ignored request_id=%s account=%s tool=%s native_keys=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, nativeKeys, strings.Join(clientTools, ","))
 								} else {
-									log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s args=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, truncateLogValue(string(block.Args), 1000), strings.Join(clientTools, ","))
+									log.Printf("native_tool_use_rejected request_id=%s account=%s tool=%s native_keys=%s client_tools=%s", requestID, route.Account.ID, block.ToolName, nativeKeys, strings.Join(clientTools, ","))
 								}
 								message := "model called Capy built-in tool " + block.ToolName + "; only the provided functions are allowed"
 								if strings.EqualFold(block.ToolName, "wait") {
@@ -1897,7 +1906,7 @@ func isRetryableRunError(runErr *capyRunError) bool {
 	switch runErr.Code {
 	case "account_suspended", "upstream_auth_error", "insufficient_quota", "rate_limit_exceeded", "model_tools_unsupported", "device_offline",
 		"upstream_timeout", "upstream_idle_timeout", "upstream_stream_error", "upstream_error", "empty_upstream_response",
-		"tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid",
+		"tool_call_protocol_error", "tool_call_unknown_tool", "tool_call_arguments_invalid", "native_tool_arguments_invalid",
 		"parallel_tool_calls_disabled", "tool_choice_violation", "model_called_builtin_tool", "invalid_tool_continuation", "model_unavailable":
 		return true
 	default:

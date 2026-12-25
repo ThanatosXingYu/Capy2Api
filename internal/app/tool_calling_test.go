@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -795,5 +796,102 @@ func TestUnknownToolLogsRawResponse(t *testing.T) {
 	logText := logs.String()
 	if !strings.Contains(logText, "tool_call_unknown_tool") || !strings.Contains(logText, "raw_upstream_response=") || !strings.Contains(logText, "unknown_tool") {
 		t.Fatalf("unknown tool log missing raw response: %s", logText)
+	}
+}
+
+func TestNativeToolArgumentsConvertToClientSchema(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{
+		{Name: "Read", Parameters: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"},"offset":{"type":"number"},"limit":{"type":"number"}},"required":["file_path"]}`)},
+		{Name: "Write", Parameters: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"},"content":{"type":"string"}},"required":["file_path","content"]}`)},
+		{Name: "Edit", Parameters: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["file_path","old_string","new_string"]}`)},
+		{Name: "Bash", Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command"]}`)},
+	}}
+	cases := []struct {
+		name     string
+		block    capyBlock
+		wantTool string
+		wantArgs map[string]any
+	}{
+		{
+			name:     "read path to file_path",
+			block:    capyBlock{ToolName: "read", Args: json.RawMessage(`{"path":"/app/data/tasks/92/i70080/screenshot.png","offset":10,"limit":20}`)},
+			wantTool: "Read",
+			wantArgs: map[string]any{"file_path": "/app/data/tasks/92/i70080/screenshot.png", "offset": float64(10), "limit": float64(20)},
+		},
+		{
+			name:     "read file_path passthrough",
+			block:    capyBlock{ToolName: "read", Args: json.RawMessage(`{"file_path":"/tmp/example.png"}`)},
+			wantTool: "Read",
+			wantArgs: map[string]any{"file_path": "/tmp/example.png"},
+		},
+		{
+			name:     "write path to file_path",
+			block:    capyBlock{ToolName: "write", Args: json.RawMessage(`{"path":"/tmp/out.txt","content":"hello"}`)},
+			wantTool: "Write",
+			wantArgs: map[string]any{"file_path": "/tmp/out.txt", "content": "hello"},
+		},
+		{
+			name:     "edit old_text new_text",
+			block:    capyBlock{ToolName: "edit", Args: json.RawMessage(`{"path":"/tmp/out.txt","old_text":"hello","new_text":"world","replace_all":true}`)},
+			wantTool: "Edit",
+			wantArgs: map[string]any{"file_path": "/tmp/out.txt", "old_string": "hello", "new_string": "world", "replace_all": true},
+		},
+		{
+			name:     "bash command",
+			block:    capyBlock{ToolName: "bash", Args: json.RawMessage(`{"command":"echo hi","description":"test"}`)},
+			wantTool: "Bash",
+			wantArgs: map[string]any{"command": "echo hi", "description": "test"},
+		},
+		{
+			name:     "bash cmd alias",
+			block:    capyBlock{ToolName: "bash", Args: json.RawMessage(`{"cmd":"echo hi"}`)},
+			wantTool: "Bash",
+			wantArgs: map[string]any{"command": "echo hi"},
+		},
+	}
+	for _, testCase := range cases {
+		calls, ok := nativeToolCallToClientCalls(testCase.block, spec)
+		if !ok || len(calls) != 1 || calls[0].Function.Name != testCase.wantTool {
+			t.Fatalf("%s: calls=%+v ok=%v", testCase.name, calls, ok)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &got); err != nil {
+			t.Fatalf("%s: decode args: %v", testCase.name, err)
+		}
+		if !reflect.DeepEqual(got, testCase.wantArgs) {
+			t.Fatalf("%s: args=%+v want=%+v", testCase.name, got, testCase.wantArgs)
+		}
+	}
+
+	conversion, handled, convErr := convertNativeToolCall(capyBlock{ToolName: "read", Args: json.RawMessage(`{"foo":"bar"}`)}, spec)
+	if !handled || convErr == nil || len(conversion.Calls) != 0 {
+		t.Fatalf("invalid read conversion = %+v handled=%v err=%v", conversion, handled, convErr)
+	}
+	if !strings.Contains(convErr.Error(), `missing required property "file_path"`) || !strings.Contains(convErr.Error(), "foo") {
+		t.Fatalf("unexpected conversion error: %v", convErr)
+	}
+	if strings.Contains(convErr.Error(), "bar") {
+		t.Fatalf("conversion error leaked argument value: %v", convErr)
+	}
+}
+
+func TestNativeExecuteJSToolCallsConvertToClientSchema(t *testing.T) {
+	spec := &toolCallingSpec{Tools: []chatToolDefinition{
+		{Name: "Read", Parameters: json.RawMessage(`{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}`)},
+		{Name: "Bash", Parameters: json.RawMessage(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)},
+	}}
+	code := `const a = await tools.read({ path: "/app/data/tasks/92/i70080/screenshot.png" });
+const b = await tools.capy.bash({ cmd: "echo hello" });
+return { a, b };`
+	block := capyBlock{ToolName: "execute", Args: json.RawMessage(mustStressJSON(map[string]any{"code": code}))}
+	calls, ok := nativeToolCallToClientCalls(block, spec)
+	if !ok || len(calls) != 2 {
+		t.Fatalf("calls = %+v, ok = %v, want 2 converted calls", calls, ok)
+	}
+	if calls[0].Function.Name != "Read" || !strings.Contains(calls[0].Function.Arguments, `"file_path":"/app/data/tasks/92/i70080/screenshot.png"`) {
+		t.Fatalf("read call = %+v", calls[0])
+	}
+	if calls[1].Function.Name != "Bash" || !strings.Contains(calls[1].Function.Arguments, `"command":"echo hello"`) {
+		t.Fatalf("bash call = %+v", calls[1])
 	}
 }
